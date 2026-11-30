@@ -1,11 +1,10 @@
 name: Build Firmware
 
-# 手动触发：Actions 页面点 Run workflow，选择机型即可
 on:
   workflow_dispatch:
     inputs:
       device:
-        description: '目标机型（对应 CONFIG_TARGET_zte_zx279133_DEVICE_xxx）'
+        description: '目标机型'
         required: true
         default: 'star_sg350h'
         type: choice
@@ -16,6 +15,11 @@ on:
           - zte_f7005mv3
           - zte_g7615
           - zte_g7615av5
+      check_only:
+        description: '仅解析配置（不编译，用来验证插件名）'
+        required: false
+        type: boolean
+        default: false
       release:
         description: '编译成功后创建 Release'
         required: false
@@ -32,9 +36,7 @@ concurrency:
 jobs:
   build:
     name: ${{ inputs.device }}
-    # 22.04 的 host 工具链最稳；24.04 常年踩 gcc-multilib / 包名的坑
     runs-on: ubuntu-22.04
-    # 硬上限 6 小时，这里留 10 分钟余量
     timeout-minutes: 350
     env:
       DEVICE: ${{ inputs.device }}
@@ -46,7 +48,6 @@ jobs:
           set -euo pipefail
           sudo mkdir -p "$BUILD_DIR"
           sudo chown -R "$USER:$USER" "$BUILD_DIR"
-          echo "=== 磁盘容量（/ 只有十几 G，/mnt 才是大头）==="
           df -h / /mnt
 
       - name: 安装编译依赖
@@ -55,7 +56,6 @@ jobs:
         run: |
           set -e
           sudo apt-get -yqq update
-          # ImmortalWrt 官方环境初始化脚本（与 README 的 apt 列表等价）
           sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
           sudo apt-get -yqq install dos2unix file zstd
           sudo timedatectl set-timezone Asia/Shanghai
@@ -64,11 +64,22 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf "$BUILD_DIR/repo"
-          # 不浅克隆：保留 git 历史，版本号/REVISION 才能正确生成
           git clone --single-branch --branch "$GITHUB_REF_NAME" \
             "https://github.com/${GITHUB_REPOSITORY}.git" "$BUILD_DIR/repo"
           cd "$BUILD_DIR/repo"
           echo "commit: $(git log -1 --pretty='%h %s')"
+
+      - name: 追加额外 feeds（可选）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          if [ -f feeds.extra.conf ]; then
+            echo "[i] 检测到 feeds.extra.conf，追加到 feeds.conf.default"
+            sed -e 's/\r$//' feeds.extra.conf | grep -Ev '^[[:space:]]*(#|$)' >> feeds.conf.default || true
+            echo "当前 feed 列表:"; cat feeds.conf.default
+          else
+            echo "[i] 无额外 feed"
+          fi
 
       - name: 恢复 dl 下载缓存
         uses: actions/cache@v4
@@ -78,18 +89,17 @@ jobs:
           restore-keys: |
             dl-${{ inputs.device }}-
 
-      # ！！必须排在写 .config 之前：luci 等包只有在 feeds 装好后才会进入包索引，
-      # 顺序反了会导致 defconfig 把 luci 全家静默丢掉，最后装 rootfs 报 no such package。
-      - name: 更新 feeds（并校验 luci 源）
+      # 必须排在写 .config 之前：luci 等包只有 feeds 装好后才会进入包索引
+      - name: 更新 feeds
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/repo"
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-          # 注意：feeds install 会把每个包以软链平铺到 package/feeds/<feed>/<包名>，
-          # 原来仓库里的 collections/ 这类中间层级不会保留，所以不能按原路径校验。
-          for f in packages luci routing telephony; do
+          # feeds install 会把包软链平铺到 package/feeds/<feed>/<包名>，
+          # 只做数量级校验，避免依赖具体路径
+          for f in $(grep -E '^src-' feeds.conf.default | awk '{print $2}'); do
             cnt=$(ls -1 "package/feeds/$f" 2>/dev/null | wc -l)
             echo "  - feed '$f': $cnt 个包"
             if [ "${cnt:-0}" -lt 5 ]; then
@@ -97,9 +107,62 @@ jobs:
               exit 1
             fi
           done
-          echo "[OK] 四个 feed 均已安装"
+          echo "[OK] feeds 均已安装"
 
-      - name: 写入 .config 并锁定机型
+      # 处理仓库/官方 feed 里都没有的插件：从 GitHub 拉单个包目录塞进 package/
+      - name: 追加外部插件（可选）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          [ -f packages.extra.conf ] || { echo "[i] 无 packages.extra.conf，跳过"; exit 0; }
+          echo "[i] 读取 packages.extra.conf"
+
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            line="${raw%%#*}"
+            line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            [ -z "$line" ] && continue
+
+            set -- $line
+            name="$1"; url="${2:-}"; sub="${3:-}"
+            if [ -z "$url" ]; then
+              echo "::error::行格式错误（需要: 包名 仓库地址 [包目录]）: $line"; exit 1
+            fi
+
+            ref=""
+            case "$url" in
+              *@*) ref="${url##*@}"; url="${url%@*}" ;;
+            esac
+
+            work="$BUILD_DIR/extpkg/$name"
+            rm -rf "$work"; mkdir -p "$work"
+            echo "[i] $name <- $url ${ref:+($ref)}"
+            if [ -n "$ref" ]; then
+              git clone --depth 1 --branch "$ref" "$url" "$work/repo"
+            else
+              git clone --depth 1 "$url" "$work/repo"
+            fi
+
+            src="$work/repo"
+            [ -n "$sub" ] && src="$work/repo/$sub"
+            if [ ! -f "$src/Makefile" ]; then
+              echo "::error::$name 指定的目录下没有 Makefile"
+              echo "仓库里可用的 Makefile 位置："
+              find "$work/repo" -maxdepth 3 -name Makefile -printf '  %P\n' | head -20 || true
+              exit 1
+            fi
+
+            rm -rf "package/$name"
+            cp -a "$src" "package/$name"
+            rm -rf "package/$name/.git"
+            pkg=$(sed -n 's/^[[:space:]]*PKG_NAME[[:space:]]*[?:]*=[[:space:]]*//p' "package/$name/Makefile" | head -n1 | tr -d '[:space:]')
+            echo "  -> package/$name  (PKG_NAME=${pkg:-未声明})"
+            if [ -n "$pkg" ] && [ "$pkg" != "$name" ]; then
+              echo "::warning::目录名 $name 与 PKG_NAME=$pkg 不一致，plugins.conf 里要写 $pkg"
+            fi
+          done < packages.extra.conf
+          echo "[OK] 外部插件已放入 package/"
+
+      - name: 写入基础配置并锁定机型
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/repo"
@@ -109,26 +172,78 @@ jobs:
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           EOF
           make defconfig
-
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
-            || { echo "::error::机型 ${DEVICE} 未生效，请检查名称"; exit 1; }
+            || { echo "::error::机型 ${DEVICE} 未生效：名称拼错，或当前源码还没有这个机型（先 Sync fork）"; exit 1; }
+          echo "[OK] 机型: ${DEVICE}，默认包 $(grep -c '^CONFIG_PACKAGE_.*=y' .config) 个"
 
-          # default-settings / default-settings-chn 依赖 luci 与中文语言包，
-          # 这两项没选中说明 feeds 没生效，提前失败，别浪费一小时
-          grep -q "^CONFIG_PACKAGE_luci=y" .config \
-            || { echo "::error::luci 未进入配置，feeds 可能未生效"; grep '^CONFIG_PACKAGE_luci' .config || true; exit 1; }
-          grep -q "^CONFIG_PACKAGE_luci-i18n-base-zh-cn=y" .config \
-            || { echo "::warn::luci-i18n-base-zh-cn 未选中"; }
+      - name: 应用插件清单
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
 
-          echo "[OK] 目标机型已锁定: ${DEVICE}"
-          echo "已选中包数量: $(grep -c '^CONFIG_PACKAGE_.*=y' .config)"
+          conf_files=()
+          [ -f plugins.conf ] && conf_files+=("plugins.conf")
+          [ -f "plugins-${DEVICE}.conf" ] && conf_files+=("plugins-${DEVICE}.conf")
+          if [ ${#conf_files[@]} -eq 0 ]; then
+            echo "[i] 没有 plugins.conf，保持默认配置"
+            exit 0
+          fi
+
+          add_list=""
+          del_list=""
+          for cf in "${conf_files[@]}"; do
+            echo "[i] 读取插件清单: $cf"
+            while IFS= read -r raw || [ -n "$raw" ]; do
+              line="${raw%%#*}"
+              line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+              [ -z "$line" ] && continue
+              case "$line" in
+                -*) del_list="$del_list ${line#-}" ;;
+                 *) add_list="$add_list $line" ;;
+              esac
+            done < "$cf"
+          done
+
+          : > plugin-extra.config
+          for n in $add_list; do echo "CONFIG_PACKAGE_${n}=y" >> plugin-extra.config; done
+          for n in $del_list; do echo "CONFIG_PACKAGE_${n}=n" >> plugin-extra.config; done
+          sort -u plugin-extra.config -o plugin-extra.config
+
+          echo "=== 待应用 ==="; cat plugin-extra.config
+          cat plugin-extra.config >> .config
+          make defconfig
+
+          rc=0
+          for n in $add_list; do
+            if ! grep -q "^CONFIG_PACKAGE_${n}=y" .config; then
+              if grep -q "^# CONFIG_PACKAGE_${n} is not set" .config; then
+                echo "::error::插件 '$n' 存在但被关闭了（依赖不满足或与其它包冲突）"
+              else
+                echo "::error::插件 '$n' 在配置里不存在：名字拼错、所在 feed 没装，或外部插件的 PKG_NAME 与包名不一致"
+              fi
+              rc=1
+            fi
+          done
+          for n in $del_list; do
+            if grep -q "^CONFIG_PACKAGE_${n}=y" .config; then
+              echo "::warning::插件 '$n' 仍被启用（多半被其它包 select 强制），要关掉得改代码层"
+            fi
+          done
+
+          echo "=== 当前启用的 LuCI 应用 ==="
+          grep -oP '^CONFIG_PACKAGE_\Kluci-app-[a-z0-9-]+(?==y)' .config | sort | tr '\n' ' ' || true
+          echo
+          echo "=== 已选中包总数: $(grep -c '^CONFIG_PACKAGE_.*=y' .config) ==="
+          exit $rc
 
       - name: 下载源码包
+        if: ${{ !inputs.check_only }}
         run: |
           cd "$BUILD_DIR/repo"
           make download -j"$(nproc)" || make download -j1 V=s
 
       - name: 编译固件
+        if: ${{ !inputs.check_only }}
         run: |
           cd "$BUILD_DIR/repo"
           make -j"$(nproc)" || make -j1 V=s
@@ -137,12 +252,12 @@ jobs:
         if: always()
         run: |
           cd "$BUILD_DIR/repo"
-          echo "=== lscpu ==="; lscpu | grep -E 'Model name|^CPU\(s\)' || true
           echo "=== df -h ==="; df -h / /mnt || true
           echo "=== du ==="; du -sh build_dir dl staging_dir bin 2>/dev/null || true
-          echo "=== 产物目录 ==="; find bin/targets/zte/zx279133 -maxdepth 1 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n || true
+          echo "=== 产物 ==="; find bin/targets/zte/zx279133 -maxdepth 1 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n || true
 
       - name: 收集产物
+        if: ${{ !inputs.check_only }}
         id: collect
         run: |
           set -euo pipefail
@@ -151,8 +266,7 @@ jobs:
           shopt -s nullglob
           files=(bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb)
           if [ ${#files[@]} -eq 0 ]; then
-            echo "::error::未找到固件产物，编译可能未真正完成"
-            exit 1
+            echo "::error::未找到固件产物，编译可能未真正完成"; exit 1
           fi
           cp -v "${files[@]}" upload/
           for f in bin/targets/zte/zx279133/*.manifest bin/targets/zte/zx279133/*.sha256sums; do
@@ -164,6 +278,7 @@ jobs:
           echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
 
       - name: 上传 artifact
+        if: ${{ !inputs.check_only }}
         uses: actions/upload-artifact@v4
         with:
           name: ZWRT-${{ inputs.device }}-${{ github.run_number }}
@@ -172,7 +287,7 @@ jobs:
           retention-days: 30
 
       - name: 创建 Release
-        if: inputs.release
+        if: ${{ inputs.release && !inputs.check_only }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.device }}-${{ steps.collect.outputs.date }}
@@ -180,12 +295,11 @@ jobs:
           files: /mnt/wrt/repo/upload/*
           fail_on_unmatched_files: true
           body: |
-            ZWRT 固件自动编译
+            ZWRT 固件自动编译（含自定义插件）
 
             机型：`${{ inputs.device }}`
             源码：${{ github.repository }} @ ${{ github.sha }}
             构建：run #${{ github.run_number }}
-            时区：Asia/Shanghai
 
             产物说明：
             - `squashfs-sysupgrade.bin`：系统内升级用
