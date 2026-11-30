@@ -1,0 +1,170 @@
+name: Build Firmware
+
+# 手动触发：Actions 页面点 Run workflow，选择机型即可
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: '目标机型（对应 CONFIG_TARGET_zte_zx279133_DEVICE_xxx）'
+        required: true
+        default: 'star_sg350h'
+        type: choice
+        options:
+          - star_sg350h
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          - zte_f7005mv3
+          - zte_g7615
+      release:
+        description: '编译成功后创建 Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ inputs.device }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ inputs.device }}
+    # 22.04 的 host 工具链最稳；24.04 常年踩 gcc-multilib / 包名的坑
+    runs-on: ubuntu-22.04
+    # 硬上限 6 小时，这里留 10 分钟余量
+    timeout-minutes: 350
+    env:
+      DEVICE: ${{ inputs.device }}
+      BUILD_DIR: /mnt/wrt
+      TZ: Asia/Shanghai
+    steps:
+      - name: 准备 /mnt 编译盘
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$BUILD_DIR"
+          sudo chown -R "$USER:$USER" "$BUILD_DIR"
+          echo "=== 磁盘容量（/ 只有十几 G，/mnt 才是大头）==="
+          df -h / /mnt
+
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -e
+          sudo apt-get -yqq update
+          # ImmortalWrt 官方环境初始化脚本（与 README 的 apt 列表等价）
+          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
+          sudo apt-get -yqq install dos2unix file zstd
+          sudo timedatectl set-timezone Asia/Shanghai
+
+      - name: 拉取源码到 /mnt
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR/repo"
+          # 不浅克隆：保留 git 历史，版本号/REVISION 才能正确生成
+          git clone --single-branch --branch "$GITHUB_REF_NAME" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" "$BUILD_DIR/repo"
+          cd "$BUILD_DIR/repo"
+          echo "commit: $(git log -1 --pretty='%h %s')"
+
+      - name: 恢复 dl 下载缓存
+        uses: actions/cache@v4
+        with:
+          path: /mnt/wrt/repo/dl
+          key: dl-${{ inputs.device }}-${{ github.run_id }}
+          restore-keys: |
+            dl-${{ inputs.device }}-
+
+      - name: 写入 .config 并锁定机型
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          EOF
+          make defconfig
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "机型 ${DEVICE} 未生效，请检查名称"; exit 1; }
+          echo "[OK] 目标机型已锁定: ${DEVICE}"
+
+      - name: 更新 feeds
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 下载源码包
+        run: |
+          cd "$BUILD_DIR/repo"
+          make download -j"$(nproc)" || make download -j1 V=s
+
+      - name: 编译固件
+        run: |
+          cd "$BUILD_DIR/repo"
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: 输出编译信息
+        if: always()
+        run: |
+          cd "$BUILD_DIR/repo"
+          echo "=== lscpu ==="; lscpu | grep -E 'Model name|^CPU\(s\)' || true
+          echo "=== df -h ==="; df -h / /mnt || true
+          echo "=== du ==="; du -sh build_dir dl staging_dir bin 2>/dev/null || true
+          echo "=== 产物目录 ==="; find bin/targets/zte/zx279133 -maxdepth 1 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n || true
+
+      - name: 收集产物
+        id: collect
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          mkdir -p upload
+          shopt -s nullglob
+          files=(bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "未找到固件产物，编译可能未真正完成"
+            exit 1
+          fi
+          cp -v "${files[@]}" upload/
+          for f in bin/targets/zte/zx279133/*.manifest bin/targets/zte/zx279133/*.sha256sums; do
+            [ -f "$f" ] && cp -v "$f" upload/
+          done
+          cp .config "upload/config-${DEVICE}.txt"
+          ( cd upload && sha256sum * > sha256sums.txt )
+          ls -lh upload
+          echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-${{ inputs.device }}-${{ github.run_number }}
+          path: /mnt/wrt/repo/upload/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 创建 Release
+        if: inputs.release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.device }}-${{ steps.collect.outputs.date }}
+          name: ${{ inputs.device }} ${{ steps.collect.outputs.date }}
+          files: /mnt/wrt/repo/upload/*
+          fail_on_unmatched_files: true
+          body: |
+            ZWRT 固件自动编译
+
+            机型：`${{ inputs.device }}`
+            源码：${{ github.repository }} @ ${{ github.sha }}
+            构建：run #${{ github.run_number }}
+            时区：Asia/Shanghai
+
+            产物说明：
+            - `squashfs-sysupgrade.bin`：系统内升级用
+            - `initramfs-factory.bin`：从原厂固件刷入用
+            - `initramfs.itb`：U-Boot / 原厂工具刷入用
+
+            刷机有风险，务必确认机型匹配，并保留原厂固件备份。
