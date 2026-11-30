@@ -86,16 +86,17 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-          if [ ! -d package/feeds/luci ]; then
-            echo "::error::luci feed 没装上，检查 feeds.conf.default 里 fxfall/luci 是否可访问"
-            ls -1 feeds || true
-            exit 1
-          fi
-          if [ ! -f package/feeds/luci/collections/luci/Makefile ]; then
-            echo "::error::luci 元包定义缺失（package/feeds/luci/collections/luci/Makefile）"
-            exit 1
-          fi
-          echo "[OK] feeds 已就绪，luci 元包可见"
+          # 注意：feeds install 会把每个包以软链平铺到 package/feeds/<feed>/<包名>，
+          # 原来仓库里的 collections/ 这类中间层级不会保留，所以不能按原路径校验。
+          for f in packages luci routing telephony; do
+            cnt=$(ls -1 "package/feeds/$f" 2>/dev/null | wc -l)
+            echo "  - feed '$f': $cnt 个包"
+            if [ "${cnt:-0}" -lt 5 ]; then
+              echo "::error::feed '$f' 没有装上，检查 feeds.conf.default 里对应的源是否可访问"
+              exit 1
+            fi
+          done
+          echo "[OK] 四个 feed 均已安装"
 
       - name: 写入 .config 并锁定机型
         run: |
