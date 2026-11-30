@@ -46,7 +46,7 @@ jobs:
       - name: 准备 /mnt 编译盘
         run: |
           set -euo pipefail
-sudo mkdir -p "$BUILD_DIR"
+          sudo mkdir -p "$BUILD_DIR"
           sudo chown -R "$USER:$USER" "$BUILD_DIR"
           df -h / /mnt
 
@@ -75,7 +75,7 @@ sudo mkdir -p "$BUILD_DIR"
           cd "$BUILD_DIR/repo"
           if [ -f feeds.extra.conf ]; then
             echo "[i] 检测到 feeds.extra.conf，追加到 feeds.conf.default"
-sed -e 's/\r$//' feeds.extra.conf | grep -Ev '^[[:space:]]*(#|$)' >> feeds.conf.default || true
+            sed -e 's/\r$//' feeds.extra.conf | grep -Ev '^[[:space:]]*(#|$)' >> feeds.conf.default || true
             echo "当前 feed 列表:"; cat feeds.conf.default
           else
             echo "[i] 无额外 feed"
@@ -103,7 +103,7 @@ sed -e 's/\r$//' feeds.extra.conf | grep -Ev '^[[:space:]]*(#|$)' >> feeds.conf.
           for f in $(grep -E '^src-' feeds.conf.default | awk '{print $2}'); do
             cnt=$(ls -1 "package/feeds/$f" 2>/dev/null | wc -l)
             echo "  - feed '$f': $cnt 个包"
-case "$f" in
+            case "$f" in
               packages|luci|routing|telephony) min=5 ;;
               *) min=1 ;;
             esac
@@ -131,7 +131,7 @@ case "$f" in
             name="$1"; url="${2:-}"; sub="${3:-}"
             if [ -z "$url" ]; then
               echo "::error::行格式错误（需要: 包名 仓库地址 [包目录]）: $line"; exit 1
-fi
+            fi
 
             ref=""
             case "$url" in
@@ -160,7 +160,7 @@ fi
             cp -a "$src" "package/$name"
             rm -rf "package/$name/.git"
             pkg=$(sed -n 's/^[[:space:]]*PKG_NAME[[:space:]]*[?:]*=[[:space:]]*//p' "package/$name/Makefile" | head -n1 | tr -d '[:space:]')
-echo "  -> package/$name  (PKG_NAME=${pkg:-未声明})"
+            echo "  -> package/$name  (PKG_NAME=${pkg:-未声明})"
             if [ -n "$pkg" ] && [ "$pkg" != "$name" ]; then
               echo "::warning::目录名 $name 与 PKG_NAME=$pkg 不一致，plugins.conf 里要写 $pkg"
             fi
@@ -188,7 +188,7 @@ echo "  -> package/$name  (PKG_NAME=${pkg:-未声明})"
 
           conf_files=()
           [ -f plugins.conf ] && conf_files+=("plugins.conf")
-[ -f "plugins-${DEVICE}.conf" ] && conf_files+=("plugins-${DEVICE}.conf")
+          [ -f "plugins-${DEVICE}.conf" ] && conf_files+=("plugins-${DEVICE}.conf")
           if [ ${#conf_files[@]} -eq 0 ]; then
             echo "[i] 没有 plugins.conf，保持默认配置"
             exit 0
@@ -213,7 +213,8 @@ echo "  -> package/$name  (PKG_NAME=${pkg:-未声明})"
           for n in $add_list; do echo "CONFIG_PACKAGE_${n}=y" >> plugin-extra.config; done
           for n in $del_list; do echo "CONFIG_PACKAGE_${n}=n" >> plugin-extra.config; done
           sort -u plugin-extra.config -o plugin-extra.config
-echo "=== 待应用 ==="; cat plugin-extra.config
+
+          echo "=== 待应用 ==="; cat plugin-extra.config
           cat plugin-extra.config >> .config
           make defconfig
 
@@ -241,7 +242,7 @@ echo "=== 待应用 ==="; cat plugin-extra.config
           exit $rc
 
       - name: 下载源码包
-if: ${{ !inputs.check_only }}
+        if: ${{ !inputs.check_only }}
         run: |
           cd "$BUILD_DIR/repo"
           make download -j"$(nproc)" || make download -j1 V=s
@@ -271,7 +272,7 @@ if: ${{ !inputs.check_only }}
           files=(bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb)
           if [ ${#files[@]} -eq 0 ]; then
             echo "::error::未找到固件产物，编译可能未真正完成"; exit 1
-fi
+          fi
           cp -v "${files[@]}" upload/
           for f in bin/targets/zte/zx279133/*.manifest bin/targets/zte/zx279133/*.sha256sums; do
             [ -f "$f" ] && cp -v "$f" upload/
