@@ -15,6 +15,7 @@ on:
           - zte_zxslc-sr1010-max
           - zte_f7005mv3
           - zte_g7615
+          - zte_g7615av5
       release:
         description: '编译成功后创建 Release'
         required: false
