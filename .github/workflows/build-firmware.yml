@@ -77,6 +77,26 @@ jobs:
           restore-keys: |
             dl-${{ inputs.device }}-
 
+      # ！！必须排在写 .config 之前：luci 等包只有在 feeds 装好后才会进入包索引，
+      # 顺序反了会导致 defconfig 把 luci 全家静默丢掉，最后装 rootfs 报 no such package。
+      - name: 更新 feeds（并校验 luci 源）
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          if [ ! -d package/feeds/luci ]; then
+            echo "::error::luci feed 没装上，检查 feeds.conf.default 里 fxfall/luci 是否可访问"
+            ls -1 feeds || true
+            exit 1
+          fi
+          if [ ! -f package/feeds/luci/collections/luci/Makefile ]; then
+            echo "::error::luci 元包定义缺失（package/feeds/luci/collections/luci/Makefile）"
+            exit 1
+          fi
+          echo "[OK] feeds 已就绪，luci 元包可见"
+
       - name: 写入 .config 并锁定机型
         run: |
           set -euo pipefail
@@ -87,16 +107,19 @@ jobs:
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           EOF
           make defconfig
-          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
-            || { echo "机型 ${DEVICE} 未生效，请检查名称"; exit 1; }
-          echo "[OK] 目标机型已锁定: ${DEVICE}"
 
-      - name: 更新 feeds
-        run: |
-          set -euo pipefail
-          cd "$BUILD_DIR/repo"
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 未生效，请检查名称"; exit 1; }
+
+          # default-settings / default-settings-chn 依赖 luci 与中文语言包，
+          # 这两项没选中说明 feeds 没生效，提前失败，别浪费一小时
+          grep -q "^CONFIG_PACKAGE_luci=y" .config \
+            || { echo "::error::luci 未进入配置，feeds 可能未生效"; grep '^CONFIG_PACKAGE_luci' .config || true; exit 1; }
+          grep -q "^CONFIG_PACKAGE_luci-i18n-base-zh-cn=y" .config \
+            || { echo "::warn::luci-i18n-base-zh-cn 未选中"; }
+
+          echo "[OK] 目标机型已锁定: ${DEVICE}"
+          echo "已选中包数量: $(grep -c '^CONFIG_PACKAGE_.*=y' .config)"
 
       - name: 下载源码包
         run: |
@@ -126,7 +149,7 @@ jobs:
           shopt -s nullglob
           files=(bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb)
           if [ ${#files[@]} -eq 0 ]; then
-            echo "未找到固件产物，编译可能未真正完成"
+            echo "::error::未找到固件产物，编译可能未真正完成"
             exit 1
           fi
           cp -v "${files[@]}" upload/
