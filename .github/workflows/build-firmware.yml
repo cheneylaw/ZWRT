@@ -302,6 +302,27 @@ jobs:
           echo "=== 已选中包总数: $(grep -c '^CONFIG_PACKAGE_.*=y' .config) ==="
           exit $rc
 
+      - name: 写入版本号（含编译日期）
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          STAMP=$(date +%y%m%d-%H%M)
+          BASE=$(grep -m1 '^CONFIG_VERSION_NUMBER=' .config | cut -d= -f2- | tr -d '"' || true)
+          if [ -z "$BASE" ]; then
+            BASE=$(sed -n 's/^VERSION_NUMBER:=\$(if \$(VERSION_NUMBER),\$(VERSION_NUMBER),\([^)]*\))/\1/p' include/version.mk | head -1)
+          fi
+          [ -n "$BASE" ] || BASE=SNAPSHOT
+          VERSION="${BASE}-${STAMP}"
+
+          sed -i '/^CONFIG_VERSION_NUMBER=/d; /^CONFIG_VERSION_FILENAMES=/d' .config
+          printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_FILENAMES=y\n' "$VERSION" >> .config
+
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "[OK] 固件版本号 = ${VERSION}（同时写入文件名与 /etc/openwrt_release）"
+          tail -3 .config
+
       - name: 下载源码包
         if: ${{ !inputs.check_only }}
         run: |
@@ -335,6 +356,17 @@ jobs:
             echo "::error::未找到固件产物，编译可能未真正完成"; exit 1
           fi
           cp -v "${files[@]}" upload/
+          # 兜底：个别镜像规则不经过 IMG_PREFIX，文件名里没带版本号就补上去
+          for f in upload/*.bin upload/*.itb; do
+            [ -f "$f" ] || continue
+            case "$(basename "$f")" in
+              *"${VERSION}"*) ;;
+              *)
+                nb=$(basename "$f" | sed "s/-\(squashfs-sysupgrade\|initramfs\)\./-${VERSION}-\1./")
+                [ "$nb" = "$(basename "$f")" ] || mv -v "$f" "upload/$nb"
+                ;;
+            esac
+          done
           for f in bin/targets/zte/zx279133/*.manifest bin/targets/zte/zx279133/*.sha256sums; do
             [ -f "$f" ] && cp -v "$f" upload/
           done
@@ -342,6 +374,84 @@ jobs:
           ( cd upload && sha256sum * > sha256sums.txt )
           ls -lh upload
           echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+
+      - name: 生成发布说明
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          # ---------- 1) 管理入口：LAN IP 与 Web 端口 ----------
+          LAN_IP=""
+          PORT="80"
+          if [ -f files/etc/config/network ]; then
+            LAN_IP=$(sed -n "/config interface 'lan'/,/^config /p" files/etc/config/network \
+                     | grep -m1 'option ipaddr' | awk '{print $NF}' | tr -d "'" || true)
+          fi
+          [ -n "$LAN_IP" ] || LAN_IP="192.168.1.1"
+          if [ -f files/etc/config/uhttpd ]; then
+            L=$(grep -m1 'listen_http' files/etc/config/uhttpd | awk '{print $NF}' || true)
+            [ -n "$L" ] && PORT="${L##*:}"
+          fi
+
+          # ---------- 2) 账号 / 密码 ----------
+          PW_DESC="空密码（首次登录时密码框留空即可，SSH 同样免密）"
+          if [ -f files/etc/shadow ] && [ -n "$(grep -m1 '^root:' files/etc/shadow | cut -d: -f2)" ]; then
+            PW_DESC="已设置自定义密码（公开仓库不显示明文，见 files/etc/shadow）"
+          fi
+
+          # ---------- 3) 本次插件清单 ----------
+          ENABLED=$(grep '^CONFIG_PACKAGE_.*=y' plugin-extra.config 2>/dev/null \
+                    | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort || true)
+          LUCI_APP=$(grep -oP '^CONFIG_PACKAGE_\Kluci-app-[a-z0-9.-]+' .config | sort -u || true)
+          LUCI_THEME=$(grep -oP '^CONFIG_PACKAGE_\Kluci-theme-[a-z0-9.-]+' .config | sort -u || true)
+          # 把多行列表压成 `a`、`b` 一行，正文更紧凑
+          JOIN_E=$(printf '%s\n' "$ENABLED" | awk 'NF{printf "%s`%s`", (n++ ? "、" : ""), $0}')
+          JOIN_L=$(printf '%s\n%s\n' "$LUCI_APP" "$LUCI_THEME" | awk 'NF{printf "%s`%s`", (n++ ? "、" : ""), $0}')
+
+          # ---------- 4) 完整包清单（作为附件，方便核对） ----------
+          grep '^CONFIG_PACKAGE_.*=y' .config | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort > "upload/packages-${DEVICE}.txt"
+
+          # ---------- 5) 写 Markdown ----------
+          {
+            echo "## ZWRT 固件 · ${DEVICE}"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| 管理地址 | http://${LAN_IP}:${PORT}/ |"
+            echo "| 登录用户 | \`root\` |"
+            echo "| 登录密码 | ${PW_DESC} |"
+            echo "| 固件版本 | \`${VERSION}\`（LuCI 概览页可见，可与文件名对照） |"
+            echo "| 编译时间 | \`${{ steps.collect.outputs.date }}\` |"
+            echo "| 源码 | \`${GITHUB_REPOSITORY} @ ${GITHUB_SHA:0:7}\` |"
+            echo "| 触发方式 | ${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}（run #${GITHUB_RUN_NUMBER}） |"
+            echo
+            echo "### 编入的插件"
+            echo
+            echo "- 插件清单：${JOIN_E:-（plugins.conf 未勾选额外插件，仅机型默认包）}"
+            if [ -n "$JOIN_L" ]; then echo "- LuCI 界面：${JOIN_L}"; fi
+            echo "- 完整包清单：附件 \`packages-${DEVICE}.txt\`（$(wc -l < "upload/packages-${DEVICE}.txt") 项，含机型默认包）"
+            echo
+            echo "### 产物说明"
+            echo
+            for f in upload/*.bin upload/*.itb; do
+              [ -f "$f" ] || continue
+              case "$(basename "$f")" in
+                *squashfs-sysupgrade.bin) echo "- \`$(basename "$f")\`：系统内升级用" ;;
+                *initramfs-factory.bin)  echo "- \`$(basename "$f")\`：从原厂固件刷入用" ;;
+                *initramfs.itb)          echo "- \`$(basename "$f")\`：U-Boot / 原厂工具刷入用" ;;
+                *)                       echo "- \`$(basename "$f")\`" ;;
+              esac
+            done
+            echo
+            echo "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。"
+          } > upload/release-notes.md
+
+          ( cd upload && sha256sum * > sha256sums.txt )
+          echo "--- 发布说明预览 ---"
+          cat upload/release-notes.md
+
 
       - name: 上传 artifact
         if: ${{ !inputs.check_only }}
@@ -362,19 +472,7 @@ jobs:
           name: ${{ matrix.device }} ${{ steps.collect.outputs.date }}
           files: /mnt/wrt/repo/upload/*
           fail_on_unmatched_files: true
-          body: |
-            ZWRT 固件自动编译（含自定义插件）
-
-            机型：`${{ matrix.device }}`
-            源码：${{ github.repository }} @ ${{ github.sha }}
-            构建：run #${{ github.run_number }}（${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}）
-
-            产物说明：
-            - `squashfs-sysupgrade.bin`：系统内升级用
-            - `initramfs-factory.bin`：从原厂固件刷入用
-            - `initramfs.itb`：U-Boot / 原厂工具刷入用
-
-            刷机有风险，务必确认机型匹配，并保留原厂固件备份。
+          body_path: /mnt/wrt/repo/upload/release-notes.md
   # 编译结束后统一清理：每个机型各保留最近 3 次（artifact / Release / dl 缓存）
   cleanup:
     name: 清理旧产物
