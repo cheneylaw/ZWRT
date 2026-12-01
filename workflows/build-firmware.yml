@@ -56,6 +56,8 @@ jobs:
     outputs:
       devices: ${{ steps.pick.outputs.devices }}
       count: ${{ steps.pick.outputs.count }}
+      # 所有机型共用同一个时间戳：既进固件版本号/文件名，也做 Release tag
+      stamp: ${{ steps.pick.outputs.stamp }}
     steps:
       - id: pick
         name: 汇总
@@ -84,6 +86,7 @@ jobs:
           echo "选中机型：$list"
           echo "devices=$json" >> "$GITHUB_OUTPUT"
           echo "count=$cnt" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(TZ=Asia/Shanghai date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.device }}
@@ -308,7 +311,8 @@ jobs:
           set -euo pipefail
           cd "$BUILD_DIR/repo"
 
-          STAMP=$(date +%y%m%d-%H%M)
+          # 时间戳由 prepare 统一给出，保证各机型版本号一致、与 Release tag 对得上
+          STAMP="${{ needs.prepare.outputs.stamp }}"
           BASE=$(grep -m1 '^CONFIG_VERSION_NUMBER=' .config | cut -d= -f2- | tr -d '"' || true)
           if [ -z "$BASE" ]; then
             BASE=$(sed -n 's/^VERSION_NUMBER:=\$(if \$(VERSION_NUMBER),\$(VERSION_NUMBER),\([^)]*\))/\1/p' include/version.mk | head -1)
@@ -369,9 +373,9 @@ jobs:
             [ -f "$f" ] && cp -v "$f" upload/
           done
           cp .config "upload/config-${DEVICE}.txt"
-          ( cd upload && sha256sum * > sha256sums.txt )
           ls -lh upload
-          echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          # 注意：sha256 由「生成发布说明」步骤写成 sha256sums-${DEVICE}.txt，这里不再生成，
+          # 否则各机型同名文件在汇总时会互相覆盖
 
       - name: 生成发布说明
         if: ${{ !inputs.check_only }}
@@ -421,7 +425,7 @@ jobs:
             echo "| 登录用户 | \`root\` |"
             echo "| 登录密码 | ${PW_DESC} |"
             echo "| 固件版本 | \`${VERSION}\`（LuCI 概览页可见，可与文件名对照） |"
-            echo "| 编译时间 | \`${{ steps.collect.outputs.date }}\` |"
+            echo "| 编译时间 | \`${{ needs.prepare.outputs.stamp }}\` |"
             echo "| 源码 | \`${GITHUB_REPOSITORY} @ ${GITHUB_SHA:0:7}\` |"
             echo "| 触发方式 | ${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}（run #${GITHUB_RUN_NUMBER}） |"
             echo
@@ -444,11 +448,10 @@ jobs:
             done
             echo
             echo "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。"
-          } > upload/release-notes.md
+          } > "upload/release-notes-${DEVICE}.md"
 
-          ( cd upload && sha256sum * > sha256sums.txt )
           echo "--- 发布说明预览 ---"
-          cat upload/release-notes.md
+          cat "upload/release-notes-${DEVICE}.md"
 
 
       - name: 上传 artifact
@@ -460,21 +463,96 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # 所有机型编完后汇总成一个 Release：一次 run 只出一个 tag，下载时靠文件名里的机型后缀区分
+  release:
+    name: 汇总发布
+    needs: [prepare, build]
+    if: ${{ always() && !inputs.check_only && (inputs.release || github.event_name == 'schedule') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      TAG: ZWRT-${{ needs.prepare.outputs.stamp }}
+    steps:
+      - name: 下载各机型产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ZWRT-*
+          merge-multiple: true
+          path: release
+
+      - name: 整理文件并生成汇总说明
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p out notes
+          shopt -s nullglob
+
+          for f in release/*.bin release/*.itb release/*.manifest release/config-*.txt release/packages-*.txt; do
+            [ -f "$f" ] || continue
+            mv "$f" out/
+          done
+          for f in release/release-notes-*.md; do
+            [ -f "$f" ] || continue
+            mv "$f" notes/
+          done
+          rm -f release/sha256sums*.txt
+
+          if [ -z "$(ls -A out)" ]; then
+            echo "::warning::没有任何机型产物（可能全部编译失败），本次不发布"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ( cd out && sha256sum * > sha256sums.txt )
+
+          DEVS=$(ls notes/*.md 2>/dev/null | sed 's#notes/release-notes-##; s#\.md$##' | tr '\n' ',' | sed 's/,$//; s/,/、/g')
+
+          {
+            echo "# ZWRT 固件 · ${TAG}"
+            echo
+            echo "本次打包机型：${DEVS}（编译失败、没有产物的机型不在此列）。"
+            echo
+            echo "下载时看文件名里的机型后缀（\`star_sg350h\` / \`zte_g7615av5\` / \`zte_g7615\` / \`zte_f7005mv3\` / \`zte_zxslc-sr1010\` …）挑自己那台。"
+            echo
+            echo "| 文件 | 大小 |"
+            echo "|---|---|"
+            for f in out/*; do
+              case "$(basename "$f")" in sha256sums.txt) continue ;; esac
+              echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"
+            done
+            echo
+            for n in notes/*.md; do
+              cat "$n"
+              echo
+            done
+            echo "---"
+            echo "全部文件的 SHA256 见附件 \`sha256sums.txt\`。"
+          } > body.md
+
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          echo "--- 汇总说明预览 ---"
+          cat body.md
+
       - name: 创建 Release
-        # 手动勾了 release，或者本次是定时触发，都发 Release
-        if: ${{ (inputs.release || github.event_name == 'schedule') && !inputs.check_only }}
+        if: ${{ steps.pack.outputs.ok == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           make_latest: true
-          tag_name: ${{ matrix.device }}-${{ steps.collect.outputs.date }}
-          name: ${{ matrix.device }} ${{ steps.collect.outputs.date }}
-          files: /mnt/wrt/repo/upload/*
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          files: |
+            out/*.bin
+            out/*.itb
+            out/*.manifest
+            out/config-*.txt
+            out/packages-*.txt
+            out/sha256sums.txt
           fail_on_unmatched_files: true
-          body_path: /mnt/wrt/repo/upload/release-notes.md
-  # 编译结束后统一清理：每个机型各保留最近 3 次（artifact / Release / dl 缓存）
+          body_path: body.md
+  # 编译结束后统一清理：Release 保留最近 3 个汇总版本，artifact 与 dl 缓存每个机型各留 3 次
   cleanup:
     name: 清理旧产物
-    needs: [prepare, build]
+    needs: [prepare, build, release]
     if: ${{ always() && !inputs.check_only }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -483,22 +561,41 @@ jobs:
       KEEP: '3'
       DEVICES: ${{ needs.prepare.outputs.devices }}
     steps:
-      - name: 每个机型只保留最近 3 次
+      - name: 清理旧 Release / artifact / 缓存
         run: |
           set -uo pipefail
           set +e   # 清理失败不影响主任务结论
           repo="${{ github.repository }}"
           devs=$(echo "$DEVICES" | tr -d '[]" ' | tr ',' ' ')
-          echo "=== 保留每个机型最近 $KEEP 次：$devs ==="
+          echo "=== Release 保留最近 $KEEP 个；artifact / 缓存每个机型保留 $KEEP 次 ==="
 
           art=$(gh api "repos/$repo/actions/artifacts?per_page=100")
-          rel=$(gh release list --limit 100 --json tagName,createdAt)
           caches=$(gh cache list --limit 100 --json id,key,createdAt 2>/dev/null || echo '[]')
 
+          # 1) Release：汇总版 tag 形如 ZWRT-<yymmdd-HHMM>，只留最近 KEEP 个（连 tag 一起删）
+          gh release list --limit 100 --json tagName,createdAt |
+          jq -r --argjson k "$KEEP" \
+            'sort_by(.createdAt) | reverse | map(select(.tagName | startswith("ZWRT-"))) | .[$k:] | .[].tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "  删 release $tag"
+            gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+          done
+
+          # 顺便清掉历史遗留的旧式 tag（<device>-<yymmdd-HHMM>）
+          gh release list --limit 100 --json tagName,createdAt |
+          jq -r 'sort_by(.createdAt) | reverse | map(select(.tagName | startswith("ZWRT-") | not)) | .[].tagName' |
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            case "$tag" in
+              *-*-*) echo "  删旧式 release $tag"; gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true ;;
+            esac
+          done
+
+          # 2) 每个机型的 artifact 与 dl 缓存各留 KEEP 次
           for dev in $devs; do
             echo "--- $dev ---"
 
-            # 1) artifact：名字形如 ZWRT-<device>-<run_number>
             echo "$art" | jq -r --arg p "ZWRT-$dev-" --argjson k "$KEEP" \
               '.artifacts | map(select(.name | startswith($p))) | sort_by(.created_at) | reverse | .[$k:] | .[].id' |
             while read -r id; do
@@ -507,16 +604,6 @@ jobs:
               gh api -X DELETE "repos/$repo/actions/artifacts/$id" >/dev/null 2>&1 || true
             done
 
-            # 2) Release：tag 形如 <device>-<yymmdd-HHMM>，连 tag 一起删
-            echo "$rel" | jq -r --arg p "$dev-" --argjson k "$KEEP" \
-              'sort_by(.createdAt) | reverse | map(select(.tagName | startswith($p))) | .[$k:] | .[].tagName' |
-            while read -r tag; do
-              [ -n "$tag" ] || continue
-              echo "  删 release $tag"
-              gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
-            done
-
-            # 3) dl 缓存：key 形如 dl-<device>-<run_id>
             echo "$caches" | jq -r --arg p "dl-$dev-" --argjson k "$KEEP" \
               'sort_by(.createdAt) | reverse | map(select(.key | startswith($p))) | .[$k:] | .[].id' |
             while read -r cid; do
