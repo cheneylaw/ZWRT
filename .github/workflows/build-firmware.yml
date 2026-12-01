@@ -1,45 +1,106 @@
 name: Build Firmware
 
 on:
+  # 定时自动编译：默认每两天一次（UTC 偶数日 20:00 = 北京时间次日 04:00）
+  # 改间隔只动这一行：每天 '0 20 * * *' / 每 3 天 '0 20 */3 * *' / 每周一 '0 20 * * 1'
+  # 定时跑时用的是下面「默认被选中」的两台机型
+  schedule:
+    - cron: '0 20 */2 * *'
   workflow_dispatch:
     inputs:
-      device:
-        description: '目标机型'
-        required: true
-        default: 'star_sg350h'
-        type: choice
-        options:
-          - star_sg350h
-          - zte_zxslc-sr1010
-          - zte_zxslc-sr1010-max
-          - zte_f7005mv3
-          - zte_g7615
-          - zte_g7615av5
+      dev_star_sg350h:
+        description: 'STAR SG350H（ZX279133 光猫，211 MiB UBI）'
+        type: boolean
+        default: true
+      dev_zte_g7615av5:
+        description: 'ZTE G7615AV5（ZX279133 光猫，Combo PON）'
+        type: boolean
+        default: true
+      dev_zte_g7615:
+        description: 'ZTE G7615（ZX279133 光猫）'
+        type: boolean
+        default: false
+      dev_zte_f7005mv3:
+        description: 'ZTE F7005MV3（ZX279133 光猫）'
+        type: boolean
+        default: false
+      dev_zte_zxslc-sr1010:
+        description: 'ZTE SR1010（路由器）'
+        type: boolean
+        default: false
+      dev_zte_zxslc-sr1010-max:
+        description: 'ZTE SR1010 Max（路由器）'
+        type: boolean
+        default: false
       check_only:
         description: '仅解析配置（不编译，用来验证插件名）'
         required: false
         type: boolean
         default: false
       release:
-        description: '编译成功后创建 Release'
+        description: '手动触发时：编译成功后创建 Release（定时触发必发）'
         required: false
         type: boolean
         default: false
 
 permissions:
   contents: write
-
-concurrency:
-  group: build-${{ github.workflow }}-${{ inputs.device }}
-  cancel-in-progress: false
+  actions: write
 
 jobs:
+  # 先把勾选的机型汇总成一个矩阵，定时触发（inputs 为空）时回落到默认两台
+  prepare:
+    name: 汇总机型
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      devices: ${{ steps.pick.outputs.devices }}
+      count: ${{ steps.pick.outputs.count }}
+    steps:
+      - id: pick
+        name: 汇总
+        env:
+          D1: ${{ inputs.dev_star_sg350h }}
+          D2: ${{ inputs.dev_zte_g7615av5 }}
+          D3: ${{ inputs.dev_zte_g7615 }}
+          D4: ${{ inputs.dev_zte_f7005mv3 }}
+          D5: ${{ inputs.dev_zte_zxslc-sr1010 }}
+          D6: ${{ inputs.dev_zte_zxslc-sr1010-max }}
+        run: |
+          set -euo pipefail
+          list=""
+          [ "$D1" = "true" ] && list="$list star_sg350h"
+          [ "$D2" = "true" ] && list="$list zte_g7615av5"
+          [ "$D3" = "true" ] && list="$list zte_g7615"
+          [ "$D4" = "true" ] && list="$list zte_f7005mv3"
+          [ "$D5" = "true" ] && list="$list zte_zxslc-sr1010"
+          [ "$D6" = "true" ] && list="$list zte_zxslc-sr1010-max"
+          # 定时触发时 inputs 全空 → 默认两台
+          if [ -z "$(echo "$list" | tr -d ' ')" ]; then
+            list="star_sg350h zte_g7615av5"
+          fi
+          json=$(printf '%s\n' $list | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+          cnt=$(echo "$list" | wc -w)
+          echo "选中机型：$list"
+          echo "devices=$json" >> "$GITHUB_OUTPUT"
+          echo "count=$cnt" >> "$GITHUB_OUTPUT"
+
   build:
-    name: ${{ inputs.device }}
+    name: ${{ matrix.device }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.count != '0' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 350
+    concurrency:
+      group: build-${{ github.workflow }}-${{ matrix.device }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        device: ${{ fromJson(needs.prepare.outputs.devices) }}
     env:
-      DEVICE: ${{ inputs.device }}
+      DEVICE: ${{ matrix.device }}
       BUILD_DIR: /mnt/wrt
       TZ: Asia/Shanghai
     steps:
@@ -85,9 +146,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /mnt/wrt/repo/dl
-          key: dl-${{ inputs.device }}-${{ github.run_id }}
+          key: dl-${{ matrix.device }}-${{ github.run_id }}
           restore-keys: |
-            dl-${{ inputs.device }}-
+            dl-${{ matrix.device }}-
 
       # 必须排在写 .config 之前：luci 等包只有 feeds 装好后才会进入包索引
       - name: 更新 feeds
@@ -286,25 +347,27 @@ jobs:
         if: ${{ !inputs.check_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: ZWRT-${{ inputs.device }}-${{ github.run_number }}
+          name: ZWRT-${{ matrix.device }}-${{ github.run_number }}
           path: /mnt/wrt/repo/upload/*
           if-no-files-found: error
           retention-days: 30
 
       - name: 创建 Release
-        if: ${{ inputs.release && !inputs.check_only }}
+        # 手动勾了 release，或者本次是定时触发，都发 Release
+        if: ${{ (inputs.release || github.event_name == 'schedule') && !inputs.check_only }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.device }}-${{ steps.collect.outputs.date }}
-          name: ${{ inputs.device }} ${{ steps.collect.outputs.date }}
+          make_latest: true
+          tag_name: ${{ matrix.device }}-${{ steps.collect.outputs.date }}
+          name: ${{ matrix.device }} ${{ steps.collect.outputs.date }}
           files: /mnt/wrt/repo/upload/*
           fail_on_unmatched_files: true
           body: |
             ZWRT 固件自动编译（含自定义插件）
 
-            机型：`${{ inputs.device }}`
+            机型：`${{ matrix.device }}`
             源码：${{ github.repository }} @ ${{ github.sha }}
-            构建：run #${{ github.run_number }}
+            构建：run #${{ github.run_number }}（${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}）
 
             产物说明：
             - `squashfs-sysupgrade.bin`：系统内升级用
@@ -312,3 +375,59 @@ jobs:
             - `initramfs.itb`：U-Boot / 原厂工具刷入用
 
             刷机有风险，务必确认机型匹配，并保留原厂固件备份。
+  # 编译结束后统一清理：每个机型各保留最近 3 次（artifact / Release / dl 缓存）
+  cleanup:
+    name: 清理旧产物
+    needs: [prepare, build]
+    if: ${{ always() && !inputs.check_only }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      KEEP: '3'
+      DEVICES: ${{ needs.prepare.outputs.devices }}
+    steps:
+      - name: 每个机型只保留最近 3 次
+        run: |
+          set -uo pipefail
+          set +e   # 清理失败不影响主任务结论
+          repo="${{ github.repository }}"
+          devs=$(echo "$DEVICES" | tr -d '[]" ' | tr ',' ' ')
+          echo "=== 保留每个机型最近 $KEEP 次：$devs ==="
+
+          art=$(gh api "repos/$repo/actions/artifacts?per_page=100")
+          rel=$(gh release list --limit 100 --json tagName,createdAt)
+          caches=$(gh cache list --limit 100 --json id,key,createdAt 2>/dev/null || echo '[]')
+
+          for dev in $devs; do
+            echo "--- $dev ---"
+
+            # 1) artifact：名字形如 ZWRT-<device>-<run_number>
+            echo "$art" | jq -r --arg p "ZWRT-$dev-" --argjson k "$KEEP" \
+              '.artifacts | map(select(.name | startswith($p))) | sort_by(.created_at) | reverse | .[$k:] | .[].id' |
+            while read -r id; do
+              [ -n "$id" ] || continue
+              echo "  删 artifact id=$id"
+              gh api -X DELETE "repos/$repo/actions/artifacts/$id" >/dev/null 2>&1 || true
+            done
+
+            # 2) Release：tag 形如 <device>-<yymmdd-HHMM>，连 tag 一起删
+            echo "$rel" | jq -r --arg p "$dev-" --argjson k "$KEEP" \
+              'sort_by(.createdAt) | reverse | map(select(.tagName | startswith($p))) | .[$k:] | .[].tagName' |
+            while read -r tag; do
+              [ -n "$tag" ] || continue
+              echo "  删 release $tag"
+              gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+            done
+
+            # 3) dl 缓存：key 形如 dl-<device>-<run_id>
+            echo "$caches" | jq -r --arg p "dl-$dev-" --argjson k "$KEEP" \
+              'sort_by(.createdAt) | reverse | map(select(.key | startswith($p))) | .[$k:] | .[].id' |
+            while read -r cid; do
+              [ -n "$cid" ] || continue
+              echo "  删 cache id=$cid"
+              gh cache delete "$cid" >/dev/null 2>&1 || true
+            done
+          done
+
+          echo "[OK] 清理完成"
