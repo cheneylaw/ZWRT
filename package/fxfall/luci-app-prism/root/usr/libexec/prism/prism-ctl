@@ -24,8 +24,7 @@ log_msg() {
 	mkdir -p "$RUNTIME_DIR"
 	local logf="$RUNTIME_DIR/prism.log" sz=0
 	if [ -f "$logf" ]; then
-		sz="$(wc -c < "$logf" 2>/dev/null | tr -d ' ' || echo 0)"
-		case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+		sz="$(file_size_bytes "$logf")"
 		if [ "$sz" -gt 65536 ]; then
 			tail -n 250 "$logf" > "${logf}.trim.$$" 2>/dev/null && \
 				mv -f "${logf}.trim.$$" "$logf" 2>/dev/null || rm -f "${logf}.trim.$$"
@@ -68,17 +67,30 @@ is_tcp_port_listening() {
 }
 
 file_size_bytes() {
-	local f="${1:-}" sz=0
+	local f="${1:-}" sz=""
 	[ -f "$f" ] || { printf '0\n'; return 0; }
-	sz="$(wc -c < "$f" 2>/dev/null | tr -d ' ' || echo 0)"
+	if command -v stat >/dev/null 2>&1; then
+		sz="$(stat -L -c %s -- "$f" 2>/dev/null || true)"
+	fi
+	case "$sz" in
+		''|*[!0-9]*)
+			sz="$(LC_ALL=C ls -Lln -- "$f" 2>/dev/null | awk 'NR == 1 { print $5; exit }' || true)"
+			;;
+	esac
 	case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
 	printf '%s\n' "$sz"
+}
+
+nft_table_exists() {
+	local tbl="${1:-}"
+	[ -n "$tbl" ] || return 1
+	nft list tables inet 2>/dev/null | grep -qx "table inet $tbl"
 }
 
 probe_core_version() {
 	local bin="$1" out line sig cache_file="$RUNTIME_DIR/core_version.cache" cached_sig cached_ver
 	[ -n "$bin" ] && [ -x "$bin" ] || return 1
-	sig="${bin}|$(ls -l "$bin" 2>/dev/null | awk '{print $5":"$6":"$7":"$8}' || true)"
+	sig="${bin}|$(LC_ALL=C ls -Lln -- "$bin" 2>/dev/null | awk 'NR == 1 { print $5":"$6":"$7":"$8; exit }' || true)"
 	if [ -s "$cache_file" ]; then
 		cached_sig="$(sed -n '1p' "$cache_file" 2>/dev/null || true)"
 		cached_ver="$(sed -n '2p' "$cache_file" 2>/dev/null || true)"
@@ -165,6 +177,7 @@ load_uci_cfg() {
 	config_load prism
 	config_get CFG_ENABLED config enabled "0"
 	config_get CFG_MODE config mode "rule"
+	config_get CFG_LOG_LEVEL config log_level "warning"
 	config_get CFG_IPV6 config ipv6 "1"
 	config_get CFG_CORE_MODE config core_mode "github"
 	config_get CFG_CORE_PATH config core_path "/etc/prism/core/mihomo"
@@ -196,6 +209,7 @@ load_uci_cfg() {
 	config_get CFG_BYPASS_CN config bypass_cn "1"
 	config_get CFG_BYPASS_QUIC config bypass_quic "0"
 	config_get CFG_CHN_URL config chnroute_url "https://proxy.seckv.com/https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute.txt"
+	UCI_CFG_LOADED=1
 }
 
 safe_core_target_path() {
@@ -224,7 +238,7 @@ safe_profile_target_path() {
 }
 
 resolve_core_bin() {
-	load_uci_cfg
+	[ "${UCI_CFG_LOADED:-0}" = "1" ] || load_uci_cfg
 	local c
 	for c in "$CFG_CORE_PATH" "/etc/prism/core/mihomo" "/usr/bin/mihomo" "/usr/sbin/mihomo"; do
 		if [ -n "$c" ] && [ -x "$c" ]; then
@@ -419,6 +433,19 @@ append_yaml_policy_item() {
 	printf '      - "%s"\n' "$(escape_yaml_dq "$v")" >> "$out"
 }
 
+append_yaml_direct_policy_item() {
+	local v="${1:-}" out="${2:-$YAML_OUT_TARGET}"
+	[ -n "$v" ] || return 0
+	case "$v" in
+		*'#'*) ;;
+		*://*) v="${v}#DIRECT" ;;
+		\[*) v="${v}#DIRECT" ;;
+		*:*:*) v="[${v}]#DIRECT" ;;
+		*) v="${v}#DIRECT" ;;
+	esac
+	printf '      - "%s"\n' "$(escape_yaml_dq "$v")" >> "$out"
+}
+
 append_custom_rule_item() {
 	local v
 	v="$(printf '%s' "${1:-}" | tr -d '\r\n')"
@@ -446,6 +473,11 @@ write_runtime_yaml_to() {
 	local ui_url="${gh_pfx}https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
 
 	local out="${dst_yaml}.next.$$"
+	local log_lvl="warning"
+	case "${CFG_LOG_LEVEL:-warning}" in
+		silent|error|warning|info|debug) log_lvl="$CFG_LOG_LEVEL" ;;
+	esac
+
 	local crules_file="$RUNTIME_DIR/custom_rules.frag.$$"
 	cat > "$out" <<EOF
 mixed-port: ${CFG_MIXED_PORT}
@@ -453,7 +485,7 @@ allow-lan: true
 bind-address: "*"
 mode: ${CFG_MODE}
 ipv6: ${bool_v6}
-log-level: info
+log-level: ${log_lvl}
 unified-delay: true
 tcp-concurrent: true
 routing-mark: ${CFG_ROUTING_MARK}
@@ -501,7 +533,7 @@ tun:
   gso-max-size: 65536
   auto-route: false
   auto-redirect: false
-  auto-detect-interface: true
+  auto-detect-interface: false
   strict-route: false
   inet4-address: [ 198.18.0.1/30 ]
 EOF
@@ -531,11 +563,14 @@ EOF
 
 	local dns_listen="0.0.0.0:${CFG_DNS_PORT}"
 	[ "$CFG_IPV6" = "1" ] && dns_listen=":${CFG_DNS_PORT}"
+	local bool_respect="true"
+	[ "$CFG_MODE" = "direct" ] && bool_respect="false"
 	cat >> "$out" <<EOF
 dns:
   enable: true
   ipv6: ${bool_v6}
   listen: "${dns_listen}"
+  respect-rules: ${bool_respect}
   enhanced-mode: fake-ip
   fake-ip-range: ${CFG_FAKE4:-198.18.0.0/15}
 EOF
@@ -563,20 +598,45 @@ EOF
 	local has_cndns="$YAML_LIST_CNT"
 	[ "$has_cndns" -gt 0 ] || printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
 
+	printf '  proxy-server-nameserver:\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+	else
+		printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	fi
+
+	printf '  direct-nameserver:\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+	else
+		printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	fi
+
 	printf '  nameserver:\n' >> "$out"
 	YAML_LIST_CNT=0
-	config_list_foreach config proxy_dns append_yaml_list_item "$out"
-	[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "https://1.1.1.1/dns-query"\n' >> "$out"
+	if [ "$CFG_MODE" = "direct" ]; then
+		config_list_foreach config cn_dns append_yaml_list_item "$out"
+		[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "223.5.5.5"\n    - "119.29.29.29"\n' >> "$out"
+	else
+		config_list_foreach config proxy_dns append_yaml_list_item "$out"
+		[ "$YAML_LIST_CNT" -gt 0 ] || printf '    - "https://1.1.1.1/dns-query"\n    - "tls://8.8.8.8:853"\n' >> "$out"
+	fi
 
+	printf '  nameserver-policy:\n' >> "$out"
+	printf '    "+.msftconnecttest.com,+.msftncsi.com,ntp.*.com,time.*.com":\n' >> "$out"
+	if [ "$has_cndns" -gt 0 ]; then
+		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
+	else
+		printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
+	fi
 	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
-		printf '  nameserver-policy:\n' >> "$out"
-		local pol_keys='"+.cn"'
-		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,geosite:cn"'
+		local pol_keys='"+.cn,+.china"'
+		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,+.china,geosite:cn"'
 		printf '    %s:\n' "$pol_keys" >> "$out"
 		if [ "$has_cndns" -gt 0 ]; then
-			config_list_foreach config cn_dns append_yaml_policy_item "$out"
+			config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
 		else
-			printf '      - "223.5.5.5"\n' >> "$out"
+			printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
 		fi
 	fi
 
@@ -600,7 +660,7 @@ EOF
 			    key == "tproxy-port" || key == "mixed-port" || key == "allow-lan" ||
 			    key == "bind-address" || key == "mode" || key == "ipv6" ||
 			    key == "log-level" || key == "unified-delay" || key == "tcp-concurrent" ||
-			    key == "routing-mark" || key == "external-controller" || key == "secret" ||
+			    key == "routing-mark" || key == "interface-name" || key == "external-controller" || key == "secret" ||
 			    key == "external-ui" || key == "external-ui-url" || key == "external-ui-name" ||
 			    key == "external-controller-cors" || key == "geox-url" ||
 			    key == "profile" || key == "tun" || key == "sniffer" || key == "dns") {
@@ -670,7 +730,7 @@ resolve_lan_devs() {
 }
 
 check_flowproxy_conflict() {
-	if nft list table inet flowproxy >/dev/null 2>&1; then
+	if nft_table_exists flowproxy; then
 		log_msg "error: conflict with active nftables table 'inet flowproxy'; refusing to hijack DNS/53"
 		return 1
 	fi
@@ -1006,6 +1066,10 @@ EOF
 	fi
 
 	ip link set "$CFG_TUN_DEV" up mtu "$CFG_TUN_MTU" 2>/dev/null || true
+	sysctl -w "net.ipv4.conf.${CFG_TUN_DEV}.rp_filter=0" >/dev/null 2>&1 || true
+	if [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)" = "1" ]; then
+		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+	fi
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
 	ip rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
@@ -1111,10 +1175,11 @@ cmd_post_up() {
 	mkdir -p /var/lock "$RUNTIME_DIR"
 	exec 9>"$POSTUP_LOCK_FILE" && flock -n 9 || exit 0
 	load_uci_cfg
-	local i=0 pid="" idx1="" idx2=""
+	local i=0 pid="" idx1="" idx2="" seen_pid=0 fw_tries=0
 	log_msg "post-up: waiting for TUN interface $CFG_TUN_DEV"
 	while [ "$i" -lt 120 ]; do
 		pid="$(pgrep -f "$RUNTIME_DIR/config.yaml" 2>/dev/null | head -n 1 || true)"
+		[ -n "$pid" ] && seen_pid=1
 		if [ -n "$pid" ] && [ -r "/sys/class/net/$CFG_TUN_DEV/ifindex" ]; then
 			idx1="$(cat "/sys/class/net/$CFG_TUN_DEV/ifindex" 2>/dev/null || true)"
 			if [ "$i" -eq 0 ]; then
@@ -1129,10 +1194,13 @@ cmd_post_up() {
 					flush_reserved_mem >/dev/null 2>&1 || true
 					return 0
 				fi
-				return 1
+				fw_tries=$((fw_tries + 1))
+				if [ "$fw_tries" -ge 3 ]; then
+					return 1
+				fi
 			fi
 		fi
-		if [ $((i % 10)) -eq 5 ] && [ -z "$pid" ]; then
+		if [ -z "$pid" ] && { { [ "$seen_pid" -eq 1 ] && [ $((i % 10)) -eq 5 ]; } || [ "$i" -ge 20 ]; }; then
 			set_last_error "mihomo core exited before creating $CFG_TUN_DEV (check logs for YAML/GeoIP/TUN error)"
 			return 1
 		fi
@@ -2195,11 +2263,16 @@ cmd_diag() {
 	fi
 	printf '\n--- TUN Interface (%s) ---\n' "$CFG_TUN_DEV"
 	ip addr show dev "$CFG_TUN_DEV" 2>&1 || true
+	printf 'rp_filter: all=%s %s=%s\n' "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo '-')" "$CFG_TUN_DEV" "$(cat "/proc/sys/net/ipv4/conf/${CFG_TUN_DEV}/rp_filter" 2>/dev/null || echo '-')"
+	printf '\n--- Default & Table %s Routes ---\n' "$RT_TABLE"
+	ip route show default 2>&1 || true
+	ip -6 route show default 2>&1 || true
+	ip route show table "$RT_TABLE" 2>&1 || true
 	printf '\n--- IP Rules (table %s) ---\n' "$RT_TABLE"
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
-	if nft list table inet prism >/dev/null 2>&1; then
-		nft list chains inet prism 2>&1 | head -n 40
+	if nft_table_exists prism; then
+		nft -t list table inet prism 2>&1 | head -n 40
 	else
 		echo '(table inet prism not loaded)'
 	fi
@@ -2265,7 +2338,7 @@ cmd_status() {
 		geodata_bytes=$((geodata_bytes + $(file_size_bytes "$gf")))
 	done
 
-	nft list table inet prism >/dev/null 2>&1 && nft_active=1
+	nft_table_exists prism && nft_active=1
 
 	json_init
 	json_add_boolean enabled "$( [ "$CFG_ENABLED" = "1" ] && echo 1 || echo 0 )"

@@ -224,6 +224,10 @@ return view.extend({
 		o.value('epon', _('1G-EPON (1.25G Symmetric)'));
 		o.value('10gepon_asym', _('10G-EPON Asymmetric (10G / 1G)'));
 		o.value('10gepon_sym', _('10G-EPON Symmetric (10G / 10G)'));
+		o.cfgvalue = function(section_id) {
+			var v = form.ListValue.prototype.cfgvalue.apply(this, arguments);
+			return (v === '10gepon' || v === 'xepon') ? '10gepon_asym' : v;
+		};
 		o.default = 'xgpon';
 		o.rmempty = false;
 
@@ -341,6 +345,12 @@ return view.extend({
 			_('3-byte Organizationally Unique Identifier in hex (e.g. 111111 for CTC).'));
 		o.placeholder = '111111';
 		o.validate = validHex6;
+		o.rmempty = true;
+
+		o = s.taboption('identity', form.Value, 'onu_model', _('EPON Short Model (c7/0001)'),
+			_('Optional 4-byte ONU_Model reported in CTC Extended OAM c7/0001 (e.g. 769E for TEWA-769E). Blank uses the first 4 bytes of Equipment ID; CTC 3.0 always reports full Equipment ID in Extended_Model.'));
+		o.datatype = 'maxlength(4)';
+		o.placeholder = '769E';
 		o.rmempty = true;
 
 		/* Tab 4: Security & Channel */
