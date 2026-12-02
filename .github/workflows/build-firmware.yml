@@ -329,6 +329,19 @@ jobs:
           cd "$BUILD_DIR/repo"
           make download -j"$(nproc)" || make download -j1 V=s
 
+      - name: 跳过 factory 救砖镜像（kernel1 槽只有 31.5 MiB）
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          f=target/linux/zte/image/pon-onus.mk
+          # 只让 ARTIFACTS 留空：sysupgrade.bin 与 initramfs.itb 照常出，factory 不再生成。
+          # 上游若改了这行，sed 会失效，用断言让构建直接失败而不是静默把 factory 打回去。
+          grep -q 'ARTIFACT/initramfs-factory.bin' "$f" || {
+            echo "::error::pon-onus.mk 结构已变化，ARTIFACTS 行需要人工确认"; exit 1; }
+          sed -i 's#ARTIFACTS := \$(if \$(IB),,\$(if \$(CONFIG_TARGET_ROOTFS_INITRAMFS),initramfs-factory.bin))#ARTIFACTS := $(if $(IB),)#' "$f"
+          grep -n '^  ARTIFACTS' "$f"
+
       - name: 编译固件
         if: ${{ !inputs.check_only }}
         run: |
