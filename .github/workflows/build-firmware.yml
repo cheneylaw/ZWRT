@@ -356,7 +356,7 @@ jobs:
             echo "::error::未找到固件产物，编译可能未真正完成"; exit 1
           fi
           cp -v "${files[@]}" upload/
-         # 兜底：个别镜像规则不经过 IMG_PREFIX，文件名里没带版本号就补上去
+          # 兜底：个别镜像规则不经过 IMG_PREFIX，文件名里没带版本号就补上去
           # 注意：IMG_PREFIX 里的版本号经过 sanitize 转成小写，比较时必须忽略大小写
           VERSION_LC=$(printf '%s' "${VERSION}" | tr 'A-Z' 'a-z')
           for f in upload/*.bin upload/*.itb; do
