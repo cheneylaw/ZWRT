@@ -3,8 +3,8 @@
 'require fs';
 'require ui';
 
-var CSS_ID = 'zpon-stylesheet-v3-r8';
-var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-8';
+var CSS_ID = 'zpon-stylesheet-v3-r10';
+var CSS_HREF = L.resource('zte-pon/zte-pon.css') + '?v=3.0.0-10';
 var BIND_REQ_PATH = '/tmp/.zte-pon-bind.req';
 
 function ensureCss() {
@@ -83,20 +83,23 @@ function serializeBindReq(params) {
 	return lines.join('\n') + '\n';
 }
 
-function fetchBindContext(fallback) {
-	if (arguments.length >= 1)
-		return execMgrJson('bind-context', fallback);
-	return execMgrJson('bind-context', {
+function defaultBindContext() {
+	return {
 		ok: false,
 		pon_dev: 'pon',
 		iptv_installed: false,
-		dsa_reserved_vids: [],
+		dsa_reserved_vids: [59, 60, 61, 62],
 		max_l2_bridges: 4,
+		unmanaged_pon_bridge_count: 0,
+		firewall_wan_zone_exists: false,
 		br_lan_section: '',
+		br_lan_name: 'br-lan',
+		br_lan_vlan_filtering: false,
 		br_lan_ports: [],
 		pulled_ports: [],
 		managed_bridges: [],
 		lan_pool: [],
+		custom_l3_ifaces: [],
 		wan: {
 			exists: false,
 			auto: true,
@@ -104,7 +107,12 @@ function fetchBindContext(fallback) {
 			proto: '',
 			username: '',
 			has_password: false,
-			wan6_bound: false
+			ipv6: '',
+			wan6_exists: false,
+			wan6_bound: false,
+			firewall_zone: '',
+			in_firewall_wan: false,
+			wan6_in_firewall_wan: false
 		},
 		iptv: {
 			installed: false,
@@ -113,8 +121,19 @@ function fetchBindContext(fallback) {
 			wan_dev: '',
 			vlan_id: '',
 			mcast_vlan: '',
-			br_iptv_ports: []
+			br_iptv_ports: [],
+			active_pon_devs: []
 		}
+	};
+}
+
+function fetchBindContext(fallback) {
+	if (arguments.length >= 1)
+		return execMgrJson('bind-context', fallback);
+	return execMgrJson('bind-context').then(function(res) {
+		if (!res || !res.ok)
+			throw new Error((res && res.error) || _('Failed to load PON binding context'));
+		return res;
 	});
 }
 
@@ -346,6 +365,7 @@ return baseclass.extend({
 	parseJsonSafe: parseJsonSafe,
 	execMgr: execMgr,
 	execMgrJson: execMgrJson,
+	defaultBindContext: defaultBindContext,
 	fetchBindContext: fetchBindContext,
 	execBindAction: execBindAction,
 	bindWan: bindWan,
