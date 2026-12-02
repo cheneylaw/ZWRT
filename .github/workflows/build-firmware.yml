@@ -378,6 +378,7 @@ jobs:
           ( cd upload && sha256sum * > sha256sums.txt )
           ls -lh upload
           echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          echo "time_human=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
 
       - name: 生成发布说明
         if: ${{ !inputs.check_only }}
@@ -426,8 +427,8 @@ jobs:
             echo "| 管理地址 | http://${LAN_IP}:${PORT}/ |"
             echo "| 登录用户 | \`root\` |"
             echo "| 登录密码 | ${PW_DESC} |"
-            echo "| 固件版本 | \`${VERSION}\`（LuCI 概览页可见，可与文件名对照） |"
-            echo "| 编译时间 | \`${{ steps.collect.outputs.date }}\` |"
+            echo "| 固件版本 | \`${VERSION}\` |"
+            echo "| 编译时间 | \`${{ steps.collect.outputs.time_human }}\` | "
             echo "| 源码 | \`${GITHUB_REPOSITORY}\` | "
             echo "| 触发方式 | ${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}（run #${GITHUB_RUN_NUMBER}） |"
             echo
