@@ -428,7 +428,7 @@ jobs:
             echo "| 登录密码 | ${PW_DESC} |"
             echo "| 固件版本 | \`${VERSION}\`（LuCI 概览页可见，可与文件名对照） |"
             echo "| 编译时间 | \`${{ steps.collect.outputs.date }}\` |"
-            echo "| 源码 | \`${GITHUB_REPOSITORY} @ ${GITHUB_SHA:0:7}\` |"
+            echo "| 源码 | \`${GITHUB_REPOSITORY}\` | "
             echo "| 触发方式 | ${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}（run #${GITHUB_RUN_NUMBER}） |"
             echo
             echo "### 编入的插件"
