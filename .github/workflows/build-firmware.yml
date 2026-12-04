@@ -356,7 +356,7 @@ jobs:
           cd "$BUILD_DIR/repo"
 
           # ---------- 1) 管理入口：LAN IP 与 Web 端口 ----------
-          LAN_IP=""
+          LAN_IP="192.168.5.1"
           PORT="80"
           if [ -f files/etc/config/network ]; then
             LAN_IP=$(sed -n "/config interface 'lan'/,/^config /p" files/etc/config/network \
