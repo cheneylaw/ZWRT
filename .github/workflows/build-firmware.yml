@@ -1,0 +1,505 @@
+name: Build Firmware
+
+on:
+  # 仅支持手动触发 (workflow_dispatch)，已移除定时编译
+  workflow_dispatch:
+    inputs:
+      dev_zte_f7615uv3b:
+        description: 'ZTE ZXHN F7615UV3b (ZX279133 光猫, MTK 闭源 mtwifi)'
+        type: boolean
+        default: true
+      check_only:
+        description: '仅解析配置 (不编译, 用来验证插件名)'
+        required: false
+        type: boolean
+        default: false
+      release:
+        description: '编译成功后创建 Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  # 汇总手动勾选的机型 (仅 F7615UV3b)
+  prepare:
+    name: 汇总机型
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      devices: ${{ steps.pick.outputs.devices }}
+      count: ${{ steps.pick.outputs.count }}
+    steps:
+      - id: pick
+        name: 汇总
+        env:
+          D1: ${{ inputs.dev_zte_f7615uv3b }}
+        run: |
+          set -euo pipefail
+          list=""
+          [ "$D1" = "true" ] && list="zte_f7615uv3b"
+          json=$(printf '%s\n' $list | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+          cnt=$(echo "$list" | wc -w)
+          echo "选中机型: ${list:-无}"
+          echo "devices=$json" >> "$GITHUB_OUTPUT"
+          echo "count=$cnt" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.device }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.count != '0' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    concurrency:
+      group: build-${{ github.workflow }}-${{ matrix.device }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        device: ${{ fromJson(needs.prepare.outputs.devices) }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      BUILD_DIR: /mnt/wrt
+      TZ: Asia/Shanghai
+    steps:
+      - name: 准备 /mnt 编译盘
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$BUILD_DIR"
+          sudo chown -R "$USER:$USER" "$BUILD_DIR"
+          df -h /mnt
+
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -e
+          sudo apt-get -yqq update
+          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)'
+          sudo apt-get -yqq install dos2unix file zstd
+          sudo timedatectl set-timezone Asia/Shanghai
+
+      - name: 拉取源码到 /mnt
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR/repo"
+          git clone --single-branch --branch "$GITHUB_REF_NAME" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" "$BUILD_DIR/repo"
+          cd "$BUILD_DIR/repo"
+          echo "commit: $(git log -1 --pretty='%h %s')"
+
+      - name: 追加额外 feeds (可选)
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          if [ -f feeds.extra.conf ]; then
+            echo "[i] 检测到 feeds.extra.conf，追加到 feeds.conf.default"
+            sed -e 's/\r$//' feeds.extra.conf | grep -Ev '^[[:space:]]*(#|$)' >> feeds.conf.default || true
+            echo "当前 feed 列表:"; cat feeds.conf.default
+          else
+            echo "[i] 无额外 feed"
+          fi
+
+      - name: 恢复 dl 下载缓存
+        uses: actions/cache@v4
+        with:
+          path: /mnt/wrt/repo/dl
+          key: dl-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: |
+            dl-${{ matrix.device }}-
+
+      # 必须排在写 .config 之前：luci 等包只有 feeds 装好后才会进入包索引
+      - name: 更新 feeds
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          # feeds install 会把包软链平铺到 package/feeds/<feed>/<包名>,
+          # 只做数量级校验，避免依赖具体路径。
+          # 四个主 feed 要有 5 个包以上；第三方 feed 可能只有 2~3 个包 (easytier 就是 3 个)，按至少 1 个判
+          for f in $(grep -E '^src-' feeds.conf.default | awk '{print $2}'); do
+            cnt=$(ls -1 "package/feeds/$f" 2>/dev/null | wc -l)
+            echo "  - feed '$f': $cnt 个包"
+            case "$f" in
+              packages|luci|routing|telephony) min=5 ;;
+              *) min=1 ;;
+            esac
+            if [ "${cnt:-0}" -lt "$min" ]; then
+              echo "::error::feed '$f' 没有装上 (期望至少 $min 个包)，检查 feeds.conf.default 里对应的源是否可访问"
+              exit 1
+            fi
+          done
+          echo "[OK] feeds 均已安装"
+
+      # 处理仓库/官方 feed 里都没有的插件：从 GitHub 拉单个包目录塞进 package/
+      - name: 追加外部插件 (可选)
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          [ -f packages.extra.conf ] || { echo "[i] 无 packages.extra.conf, 跳过"; exit 0; }
+          echo "[i] 读取 packages.extra.conf"
+
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            line="${raw%%#*}"
+            line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            [ -z "$line" ] && continue
+
+            set -- $line
+            name="$1"; url="${2:-}"; sub="${3:-}"
+            if [ -z "$url" ]; then
+              echo "::error::行格式错误 (需要: 包名 仓库地址 [包目录]) : $line"; exit 1
+            fi
+
+            ref=""
+            case "$url" in
+              *@*) ref="${url##*@}"; url="${url%@*}" ;;
+            esac
+
+            work="$BUILD_DIR/extpkg/$name"
+            rm -rf "$work"; mkdir -p "$work"
+            echo "[i] $name <- $url ${ref:+($ref)}"
+            if [ -n "$ref" ]; then
+              git clone --depth 1 --branch "$ref" "$url" "$work/repo"
+            else
+              git clone --depth 1 "$url" "$work/repo"
+            fi
+
+            src="$work/repo"
+            [ -n "$sub" ] && src="$work/repo/$sub"
+            if [ ! -f "$src/Makefile" ]; then
+              echo "::error::$name 指定的目录下没有 Makefile"
+              echo "仓库里可用的 Makefile 位置："
+              find "$work/repo" -maxdepth 3 -name Makefile -printf '  %P\n' | head -20 || true
+              exit 1
+            fi
+
+            rm -rf "package/$name"
+            cp -a "$src" "package/$name"
+            rm -rf "package/$name/.git"
+            pkg=$(sed -n 's/^[[:space:]]*PKG_NAME[[:space:]]*[:?]*=[[:space:]]*//p' "package/$name/Makefile" | head -n1 | tr -d '[:space:]')
+            echo "  -> package/$name  (PKG_NAME=${pkg:-未声明})"
+            if [ -n "$pkg" ] && [ "$pkg" != "$name" ]; then
+              echo "::warning::目录名 $name 与 PKG_NAME=$pkg 不一致，plugins.conf 里要写 $pkg"
+            fi
+          done < packages.extra.conf
+          echo "[OK] 外部插件已放入 package/"
+
+      - name: 写入基础配置并锁定机型与 Wi-Fi 底层 (方式 B: MTK 闭源 mtwifi)
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          # Wi-Fi 底层方式 B: MTK 闭源 mtwifi（与开源 kmod-mt7915e 互斥）
+          CONFIG_PACKAGE_kmod-mt7915e=n
+          CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi=y
+          CONFIG_PACKAGE_zte-mtwifi-support=y
+          EOF
+          make defconfig
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 未生效：名称拼错，或当前源码还没有这个机型 (先 Sync fork) "; exit 1; }
+          grep -q "^CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi=y" .config \
+            || { echo "::error::MTK 闭源驱动 kmod-zte-mt7916-mtwifi 未生效，请检查依赖或与 kmod-mt7915e 的互斥配置"; exit 1; }
+          grep -q "^CONFIG_PACKAGE_zte-mtwifi-support=y" .config \
+            || { echo "::error::zte-mtwifi-support 未生效"; exit 1; }
+          echo "[OK] 机型: ${DEVICE}, Wi-Fi 底层: mtwifi, 默认包 $(grep -c '^CONFIG_PACKAGE_.*=y' .config) 个"
+
+      - name: 应用插件清单
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          conf_files=()
+          [ -f plugins.conf ] && conf_files+=("plugins.conf")
+          [ -f "plugins-${DEVICE}.conf" ] && conf_files+=("plugins-${DEVICE}.conf")
+          if [ ${#conf_files[@]} -eq 0 ]; then
+            echo "[i] 没有 plugins.conf，保持默认配置"
+            exit 0
+          fi
+
+          add_list=""
+          del_list=""
+          for cf in "${conf_files[@]}"; do
+            echo "[i] 读取插件清单: $cf"
+            while IFS= read -r raw || [ -n "$raw" ]; do
+              line="${raw%%#*}"
+              line=$(printf '%s' "$line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+              [ -z "$line" ] && continue
+              case "$line" in
+                -*) del_list="$del_list ${line#-}" ;;
+                *)  add_list="$add_list $line" ;;
+              esac
+            done < "$cf"
+          done
+
+          : > plugin-extra.config
+          for n in $add_list; do echo "CONFIG_PACKAGE_${n}=y" >> plugin-extra.config; done
+          for n in $del_list; do echo "CONFIG_PACKAGE_${n}=n" >> plugin-extra.config; done
+          sort -u plugin-extra.config -o plugin-extra.config
+
+          echo "=== 待应用 ==="; cat plugin-extra.config
+          cat plugin-extra.config >> .config
+          make defconfig
+
+          rc=0
+          for n in $add_list; do
+            if ! grep -q "^CONFIG_PACKAGE_${n}=y" .config; then
+              if grep -q "^# CONFIG_PACKAGE_${n} is not set" .config; then
+                echo "::error::插件 '$n' 存在但被关闭了 (依赖不满足或与其它包冲突) "
+              else
+                echo "::error::插件 '$n' 在配置里不存在：名字拼错、所在 feed 没装，或外部插件的 PKG_NAME 与包名不一致"
+              fi
+              rc=1
+            fi
+          done
+          for n in $del_list; do
+            if grep -q "^CONFIG_PACKAGE_${n}=y" .config; then
+              echo "::warning::插件 '$n' 仍被启用 (多半被其它包 select 强制)，要关掉得改代码层"
+            fi
+          done
+
+          echo "=== 当前启用的 LuCI 应用 ==="
+          grep -oP '^CONFIG_PACKAGE_\Kluci-app-[a-z0-9-]+(?==y)' .config | sort | tr '\n' ' ' || true
+          echo
+          echo "=== 已选中包总数: $(grep -c '^CONFIG_PACKAGE_.*=y' .config) ==="
+          exit $rc
+
+      - name: 写入版本号 (含编译日期)
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          STAMP=$(date +%y%m%d-%H%M)
+          BASE=$(grep -m1 '^CONFIG_VERSION_NUMBER=' .config | cut -d= -f2- | tr -d '"' || true)
+          if [ -z "$BASE" ]; then
+            BASE=$(sed -n 's/^VERSION_NUMBER:=\$(if \$(VERSION_NUMBER),\$(VERSION_NUMBER),\([^)]*\))/\1/p' include/version.mk | head -1)
+          fi
+          [ -n "$BASE" ] || BASE=SNAPSHOT
+          VERSION="${BASE}-${STAMP}"
+
+          sed -i '/^CONFIG_VERSION_NUMBER=/d; /^CONFIG_VERSION_FILENAMES=/d' .config
+          printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_FILENAMES=y\n' "$VERSION" >> .config
+
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "[OK] 固件版本号 = ${VERSION} (同时写入文件名与 /etc/openwrt_release) "
+          tail -3 .config
+
+      - name: 下载源码包
+        if: ${{ !inputs.check_only }}
+        run: |
+          cd "$BUILD_DIR/repo"
+          make download -j"$(nproc)" || make download -j1 V=s
+
+      - name: 编译固件
+        if: ${{ !inputs.check_only }}
+        run: |
+          cd "$BUILD_DIR/repo"
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: 输出编译信息
+        if: always()
+        run: |
+          cd "$BUILD_DIR/repo"
+          echo "=== df -h ==="; df -h / /mnt || true
+          echo "=== du ==="; du -sh build_dir dl staging_dir bin 2>/dev/null || true
+          echo "=== 产物 ==="; find bin/targets/zte/zx279133 -maxdepth 1 -type f -printf '%s\t%p\n' 2>/dev/null | sort -n || true
+
+      - name: 收集产物
+        if: ${{ !inputs.check_only }}
+        id: collect
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+          mkdir -p upload
+          shopt -s nullglob
+          files=(bin/targets/zte/zx279133/*.bin bin/targets/zte/zx279133/*.itb)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::未找到固件产物，编译可能未真正完成"; exit 1
+          fi
+          cp -v "${files[@]}" upload/
+          # 兜底：个别镜像规则不经过 IMG_PREFIX，文件名里没带版本号就补上去
+          # 注意：IMG_PREFIX 里的版本号经过 sanitize 转成小写，比较时必须忽略大小写
+          VERSION_LC=$(printf '%s' "${VERSION}" | tr 'A-Z' 'a-z')
+          for f in upload/*.bin upload/*.itb; do
+            [ -f "$f" ] || continue
+            case "$(basename "$f" | tr 'A-Z' 'a-z')" in
+              *"${VERSION_LC}"*) ;;
+              *)
+                nb=$(basename "$f" | sed "s/-\(squashfs-sysupgrade\|initramfs\)\./-${VERSION}-\1./")
+                [ "$nb" = "$(basename "$f")" ] || mv -v "$f" "upload/$nb"
+                ;;
+            esac
+          done
+
+          for f in bin/targets/zte/zx279133/*.manifest bin/targets/zte/zx279133/*.sha256sums; do
+            [ -f "$f" ] && cp -v "$f" upload/
+          done
+          cp .config "upload/config-${DEVICE}.txt"
+          ( cd upload && sha256sum * > sha256sums.txt )
+          ls -lh upload
+          echo "date=$(date +%y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          echo "time_human=$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
+
+      - name: 生成发布说明
+        if: ${{ !inputs.check_only }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/repo"
+
+          # ---------- 1) 管理入口：LAN IP 与 Web 端口 ----------
+          LAN_IP=""
+          PORT="80"
+          if [ -f files/etc/config/network ]; then
+            LAN_IP=$(sed -n "/config interface 'lan'/,/^config /p" files/etc/config/network \
+              | grep -m1 'option ipaddr' | awk '{print $NF}' | tr -d "'" || true)
+          fi
+          [ -n "$LAN_IP" ] || LAN_IP="192.168.1.1"
+          if [ -f files/etc/config/uhttpd ]; then
+            L=$(grep -m1 'listen_http' files/etc/config/uhttpd | awk '{print $NF}' || true)
+            [ -n "$L" ] && PORT="${L##*:}"
+          fi
+
+          # ---------- 2) 账号 / 密码 ----------
+          PW_DESC="空密码 (首次登录时密码框留空即可，SSH 同样免密) "
+          if [ -f files/etc/shadow ] && [ -n "$(grep -m1 '^root:' files/etc/shadow | cut -d: -f2)" ]; then
+            PW_DESC="已设置自定义密码 (公开仓库不显示明文，见 files/etc/shadow) "
+          fi
+
+          # ---------- 3) 本次插件清单 ----------
+          ENABLED=$(grep '^CONFIG_PACKAGE_.*=y' plugin-extra.config 2>/dev/null \
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort || true)
+          LUCI_APP=$(grep -oP '^CONFIG_PACKAGE_\Kluci-app-[a-z0-9.-]+' .config | sort -u || true)
+          LUCI_THEME=$(grep -oP '^CONFIG_PACKAGE_\Kluci-theme-[a-z0-9.-]+' .config | sort -u || true)
+          # 把多行列表压成 `a`、`b` 一行，正文更紧凑
+          JOIN_E=$(printf '%s\n' "$ENABLED" | awk 'NF{printf "%s`%s`", (n++ ? "、" : ""), $0}')
+          JOIN_L=$(printf '%s\n%s\n' "$LUCI_APP" "$LUCI_THEME" | awk 'NF{printf "%s`%s`", (n++ ? "、" : ""), $0}')
+
+          # ---------- 4) 完整包清单 (作为附件，方便核对) ----------
+          grep '^CONFIG_PACKAGE_.*=y' .config | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort > "upload/packages-${DEVICE}.txt"
+
+          # ---------- 5) 写 Markdown ----------
+          {
+            echo "## ZWRT 固件 · ${DEVICE}"
+            echo
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| Wi-Fi 底层 | MTK 闭源 \`mtwifi\` (\`kmod-zte-mt7916-mtwifi\`) |"
+            echo "| 管理地址 | http://${LAN_IP}:${PORT}/ |"
+            echo "| 登录用户 | \`root\` |"
+            echo "| 登录密码 | ${PW_DESC} |"
+            echo "| 固件版本 | \`${VERSION}\` |"
+            echo "| 编译时间 | \`${{ steps.collect.outputs.time_human }}\` |"
+            echo "| 源码 | \`${GITHUB_REPOSITORY}\` |"
+            echo "| 触发方式 | 手动触发 (run #${GITHUB_RUN_NUMBER}) |"
+            echo
+            echo "### 编入的插件"
+            echo
+            echo "- 插件清单：${JOIN_E:-(plugins.conf 未勾选额外插件，仅机型默认包)}"
+            if [ -n "$JOIN_L" ]; then echo "- LuCI 界面：${JOIN_L}"; fi
+            echo "- 完整包清单：附件 \`packages-${DEVICE}.txt\` ($(wc -l < "upload/packages-${DEVICE}.txt") 项，含机型默认包) "
+            echo
+            echo "### 产物说明"
+            echo
+            for f in upload/*.bin upload/*.itb; do
+              [ -f "$f" ] || continue
+              case "$(basename "$f")" in
+                *squashfs-sysupgrade.bin) echo "- \`$(basename "$f")\`: 系统内升级用" ;;
+                *initramfs-factory.bin)   echo "- \`$(basename "$f")\`: 从原厂固件刷入用" ;;
+                *initramfs.itb)           echo "- \`$(basename "$f")\`: U-Boot / 原厂工具刷入用" ;;
+                *)                        echo "- \`$(basename "$f")\`" ;;
+              esac
+            done
+            echo
+            echo "刷机有风险，务必确认机型匹配，并保留原厂固件备份；刷入后首次登录建议立刻修改密码。"
+          } > upload/release-notes.md
+
+          ( cd upload && sha256sum * > sha256sums.txt )
+          echo "--- 发布说明预览 ---"
+          cat upload/release-notes.md
+
+      - name: 上传 artifact
+        if: ${{ !inputs.check_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-${{ matrix.device }}-${{ github.run_number }}
+          path: /mnt/wrt/repo/upload/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 创建 Release
+        if: ${{ inputs.release && !inputs.check_only }}
+        uses: softprops/action-gh-release@v2
+        with:
+          make_latest: true
+          tag_name: ${{ matrix.device }}-${{ steps.collect.outputs.date }}
+          name: ${{ matrix.device }} ${{ steps.collect.outputs.date }}
+          files: /mnt/wrt/repo/upload/*
+          fail_on_unmatched_files: true
+          body_path: /mnt/wrt/repo/upload/release-notes.md
+
+  # 编译结束后统一清理：保留最近 3 次 (artifact / Release / dl 缓存)
+  cleanup:
+    name: 清理旧产物
+    needs: [prepare, build]
+    if: ${{ always() && !inputs.check_only }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      KEEP: '3'
+      DEVICES: ${{ needs.prepare.outputs.devices }}
+    steps:
+      - name: 每个机型只保留最近 3 次
+        run: |
+          set -uo pipefail
+          set +e  # 清理失败不影响主任务结论
+          repo="${{ github.repository }}"
+          devs=$(echo "$DEVICES" | tr -d '[]"' | tr ',' ' ')
+          echo "=== 保留每个机型最近 $KEEP 次: $devs ==="
+
+          art=$(gh api "repos/$repo/actions/artifacts?per_page=100")
+          rel=$(gh release list --limit 100 --json tagName,createdAt)
+          caches=$(gh cache list --limit 100 --json id,key,createdAt 2>/dev/null || echo '[]')
+
+          for dev in $devs; do
+            echo "--- $dev ---"
+
+            # 1) artifact：名字形如 ZWRT-<device>-<run_number>
+            echo "$art" | jq -r --arg p "ZWRT-$dev-" --argjson k "$KEEP" \
+              '.artifacts | map(select(.name | startswith($p))) | sort_by(.created_at) | reverse | .[$k:] | .[].id' |
+            while read -r id; do
+              [ -n "$id" ] || continue
+              echo "  删 artifact id=$id"
+              gh api -X DELETE "repos/$repo/actions/artifacts/$id" >/dev/null 2>&1 || true
+            done
+
+            # 2) Release：tag 形如 <device>-<yymmdd-HHMM>，连 tag 一起删
+            echo "$rel" | jq -r --arg p "$dev-" --argjson k "$KEEP" \
+              'sort_by(.createdAt) | reverse | map(select(.tagName | startswith($p))) | .[$k:] | .[].tagName' |
+            while read -r tag; do
+              [ -n "$tag" ] || continue
+              echo "  删 release $tag"
+              gh release delete "$tag" --yes --cleanup-tag >/dev/null 2>&1 || true
+            done
+
+            # 3) dl 缓存：key 形如 dl-<device>-<run_id>
+            echo "$caches" | jq -r --arg p "dl-$dev-" --argjson k "$KEEP" \
+              'sort_by(.createdAt) | reverse | map(select(.key | startswith($p))) | .[$k:] | .[].id' |
+            while read -r cid; do
+              [ -n "$cid" ] || continue
+              echo "  删 cache id=$cid"
+              gh cache delete "$cid" >/dev/null 2>&1 || true
+            done
+          done
+
+          echo "[OK] 清理完成"
