@@ -1,44 +1,20 @@
 name: Build Firmware
 
 on:
-  # 定时自动编译：默认每两天一次（UTC 偶数日 20:00 = 北京时间次日 04:00）
-  # 改间隔只动这一行：每天 '0 20 * * *' / 每 3 天 '0 20 */3 * *' / 每周一 '0 20 * * 1'
-  # 定时跑时用的是下面「默认被选中」的两台机型
-  schedule:
-    - cron: '0 20 */2 * *'
+  # 仅支持手动触发 (workflow_dispatch)，已移除定时编译
   workflow_dispatch:
     inputs:
-      dev_star_sg350h:
-        description: 'STAR SG350H（ZX279133 光猫，211 MiB UBI）'
+      dev_zte_f7615uv3b:
+        description: 'ZTE ZXHN F7615UV3b (ZX279133 光猫, MTK 闭源 mtwifi)'
         type: boolean
         default: true
-      dev_zte_g7615av5:
-        description: 'ZTE G7615AV5（ZX279133 光猫，Combo PON）'
-        type: boolean
-        default: true
-      dev_zte_g7615:
-        description: 'ZTE G7615（ZX279133 光猫）'
-        type: boolean
-        default: false
-      dev_zte_f7005mv3:
-        description: 'ZTE F7005MV3（ZX279133 光猫）'
-        type: boolean
-        default: false
-      dev_zte_zxslc-sr1010:
-        description: 'ZTE SR1010（路由器）'
-        type: boolean
-        default: false
-      dev_zte_zxslc-sr1010-max:
-        description: 'ZTE SR1010 Max（路由器）'
-        type: boolean
-        default: false
       check_only:
-        description: '仅解析配置（不编译，用来验证插件名）'
+        description: '仅解析配置 (不编译, 用来验证插件名)'
         required: false
         type: boolean
         default: false
       release:
-        description: '手动触发时：编译成功后创建 Release（定时触发必发）'
+        description: '编译成功后创建 Release'
         required: false
         type: boolean
         default: false
@@ -48,7 +24,7 @@ permissions:
   actions: write
 
 jobs:
-  # 先把勾选的机型汇总成一个矩阵，定时触发（inputs 为空）时回落到默认两台
+  # 汇总手动勾选的机型 (仅 F7615UV3b)
   prepare:
     name: 汇总机型
     runs-on: ubuntu-22.04
@@ -60,28 +36,14 @@ jobs:
       - id: pick
         name: 汇总
         env:
-          D1: ${{ inputs.dev_star_sg350h }}
-          D2: ${{ inputs.dev_zte_g7615av5 }}
-          D3: ${{ inputs.dev_zte_g7615 }}
-          D4: ${{ inputs.dev_zte_f7005mv3 }}
-          D5: ${{ inputs.dev_zte_zxslc-sr1010 }}
-          D6: ${{ inputs.dev_zte_zxslc-sr1010-max }}
+          D1: ${{ inputs.dev_zte_f7615uv3b }}
         run: |
           set -euo pipefail
           list=""
-          [ "$D1" = "true" ] && list="$list star_sg350h"
-          [ "$D2" = "true" ] && list="$list zte_g7615av5"
-          [ "$D3" = "true" ] && list="$list zte_g7615"
-          [ "$D4" = "true" ] && list="$list zte_f7005mv3"
-          [ "$D5" = "true" ] && list="$list zte_zxslc-sr1010"
-          [ "$D6" = "true" ] && list="$list zte_zxslc-sr1010-max"
-          # 定时触发时 inputs 全空 → 默认两台
-          if [ -z "$(echo "$list" | tr -d ' ')" ]; then
-            list="star_sg350h zte_g7615av5"
-          fi
+          [ "$D1" = "true" ] && list="zte_f7615uv3b"
           json=$(printf '%s\n' $list | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
           cnt=$(echo "$list" | wc -w)
-          echo "选中机型：$list"
+          echo "选中机型: ${list:-无}"
           echo "devices=$json" >> "$GITHUB_OUTPUT"
           echo "count=$cnt" >> "$GITHUB_OUTPUT"
 
@@ -96,7 +58,7 @@ jobs:
       cancel-in-progress: false
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix:
         device: ${{ fromJson(needs.prepare.outputs.devices) }}
     env:
@@ -109,7 +71,7 @@ jobs:
           set -euo pipefail
           sudo mkdir -p "$BUILD_DIR"
           sudo chown -R "$USER:$USER" "$BUILD_DIR"
-          df -h / /mnt
+          df -h /mnt
 
       - name: 安装编译依赖
         env:
@@ -130,7 +92,7 @@ jobs:
           cd "$BUILD_DIR/repo"
           echo "commit: $(git log -1 --pretty='%h %s')"
 
-      - name: 追加额外 feeds（可选）
+      - name: 追加额外 feeds (可选)
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/repo"
@@ -158,9 +120,9 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-          # feeds install 会把包软链平铺到 package/feeds/<feed>/<包名>，
+          # feeds install 会把包软链平铺到 package/feeds/<feed>/<包名>,
           # 只做数量级校验，避免依赖具体路径。
-          # 四个主 feed 要有 5 个包以上；第三方 feed 可能只有 2~3 个包（easytier 就是 3 个），按至少 1 个判
+          # 四个主 feed 要有 5 个包以上；第三方 feed 可能只有 2~3 个包 (easytier 就是 3 个)，按至少 1 个判
           for f in $(grep -E '^src-' feeds.conf.default | awk '{print $2}'); do
             cnt=$(ls -1 "package/feeds/$f" 2>/dev/null | wc -l)
             echo "  - feed '$f': $cnt 个包"
@@ -169,18 +131,18 @@ jobs:
               *) min=1 ;;
             esac
             if [ "${cnt:-0}" -lt "$min" ]; then
-              echo "::error::feed '$f' 没有装上（期望至少 $min 个包），检查 feeds.conf.default 里对应的源是否可访问"
+              echo "::error::feed '$f' 没有装上 (期望至少 $min 个包)，检查 feeds.conf.default 里对应的源是否可访问"
               exit 1
             fi
           done
           echo "[OK] feeds 均已安装"
 
       # 处理仓库/官方 feed 里都没有的插件：从 GitHub 拉单个包目录塞进 package/
-      - name: 追加外部插件（可选）
+      - name: 追加外部插件 (可选)
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/repo"
-          [ -f packages.extra.conf ] || { echo "[i] 无 packages.extra.conf，跳过"; exit 0; }
+          [ -f packages.extra.conf ] || { echo "[i] 无 packages.extra.conf, 跳过"; exit 0; }
           echo "[i] 读取 packages.extra.conf"
 
           while IFS= read -r raw || [ -n "$raw" ]; do
@@ -191,7 +153,7 @@ jobs:
             set -- $line
             name="$1"; url="${2:-}"; sub="${3:-}"
             if [ -z "$url" ]; then
-              echo "::error::行格式错误（需要: 包名 仓库地址 [包目录]）: $line"; exit 1
+              echo "::error::行格式错误 (需要: 包名 仓库地址 [包目录]) : $line"; exit 1
             fi
 
             ref=""
@@ -220,7 +182,7 @@ jobs:
             rm -rf "package/$name"
             cp -a "$src" "package/$name"
             rm -rf "package/$name/.git"
-            pkg=$(sed -n 's/^[[:space:]]*PKG_NAME[[:space:]]*[?:]*=[[:space:]]*//p' "package/$name/Makefile" | head -n1 | tr -d '[:space:]')
+            pkg=$(sed -n 's/^[[:space:]]*PKG_NAME[[:space:]]*[:?]*=[[:space:]]*//p' "package/$name/Makefile" | head -n1 | tr -d '[:space:]')
             echo "  -> package/$name  (PKG_NAME=${pkg:-未声明})"
             if [ -n "$pkg" ] && [ "$pkg" != "$name" ]; then
               echo "::warning::目录名 $name 与 PKG_NAME=$pkg 不一致，plugins.conf 里要写 $pkg"
@@ -228,7 +190,7 @@ jobs:
           done < packages.extra.conf
           echo "[OK] 外部插件已放入 package/"
 
-      - name: 写入基础配置并锁定机型
+      - name: 写入基础配置并锁定机型与 Wi-Fi 底层 (方式 B: MTK 闭源 mtwifi)
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/repo"
@@ -237,17 +199,24 @@ jobs:
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
           CONFIG_LUCI_LANG_zh_Hans=y
+          # Wi-Fi 底层方式 B: MTK 闭源 mtwifi（与开源 kmod-mt7915e 互斥）
+          CONFIG_PACKAGE_kmod-mt7915e=n
+          CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi=y
+          CONFIG_PACKAGE_zte-mtwifi-support=y
           EOF
           make defconfig
           grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
-            || { echo "::error::机型 ${DEVICE} 未生效：名称拼错，或当前源码还没有这个机型（先 Sync fork）"; exit 1; }
-          echo "[OK] 机型: ${DEVICE}，默认包 $(grep -c '^CONFIG_PACKAGE_.*=y' .config) 个"
+            || { echo "::error::机型 ${DEVICE} 未生效：名称拼错，或当前源码还没有这个机型 (先 Sync fork) "; exit 1; }
+          grep -q "^CONFIG_PACKAGE_kmod-zte-mt7916-mtwifi=y" .config \
+            || { echo "::error::MTK 闭源驱动 kmod-zte-mt7916-mtwifi 未生效，请检查依赖或与 kmod-mt7915e 的互斥配置"; exit 1; }
+          grep -q "^CONFIG_PACKAGE_zte-mtwifi-support=y" .config \
+            || { echo "::error::zte-mtwifi-support 未生效"; exit 1; }
+          echo "[OK] 机型: ${DEVICE}, Wi-Fi 底层: mtwifi, 默认包 $(grep -c '^CONFIG_PACKAGE_.*=y' .config) 个"
 
       - name: 应用插件清单
         run: |
           set -euo pipefail
           cd "$BUILD_DIR/repo"
-
           conf_files=()
           [ -f plugins.conf ] && conf_files+=("plugins.conf")
           [ -f "plugins-${DEVICE}.conf" ] && conf_files+=("plugins-${DEVICE}.conf")
@@ -266,7 +235,7 @@ jobs:
               [ -z "$line" ] && continue
               case "$line" in
                 -*) del_list="$del_list ${line#-}" ;;
-                 *) add_list="$add_list $line" ;;
+                *)  add_list="$add_list $line" ;;
               esac
             done < "$cf"
           done
@@ -284,7 +253,7 @@ jobs:
           for n in $add_list; do
             if ! grep -q "^CONFIG_PACKAGE_${n}=y" .config; then
               if grep -q "^# CONFIG_PACKAGE_${n} is not set" .config; then
-                echo "::error::插件 '$n' 存在但被关闭了（依赖不满足或与其它包冲突）"
+                echo "::error::插件 '$n' 存在但被关闭了 (依赖不满足或与其它包冲突) "
               else
                 echo "::error::插件 '$n' 在配置里不存在：名字拼错、所在 feed 没装，或外部插件的 PKG_NAME 与包名不一致"
               fi
@@ -293,7 +262,7 @@ jobs:
           done
           for n in $del_list; do
             if grep -q "^CONFIG_PACKAGE_${n}=y" .config; then
-              echo "::warning::插件 '$n' 仍被启用（多半被其它包 select 强制），要关掉得改代码层"
+              echo "::warning::插件 '$n' 仍被启用 (多半被其它包 select 强制)，要关掉得改代码层"
             fi
           done
 
@@ -303,7 +272,7 @@ jobs:
           echo "=== 已选中包总数: $(grep -c '^CONFIG_PACKAGE_.*=y' .config) ==="
           exit $rc
 
-      - name: 写入版本号（含编译日期）
+      - name: 写入版本号 (含编译日期)
         if: ${{ !inputs.check_only }}
         run: |
           set -euo pipefail
@@ -321,7 +290,7 @@ jobs:
           printf 'CONFIG_VERSION_NUMBER="%s"\nCONFIG_VERSION_FILENAMES=y\n' "$VERSION" >> .config
 
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
-          echo "[OK] 固件版本号 = ${VERSION}（同时写入文件名与 /etc/openwrt_release）"
+          echo "[OK] 固件版本号 = ${VERSION} (同时写入文件名与 /etc/openwrt_release) "
           tail -3 .config
 
       - name: 下载源码包
@@ -387,34 +356,34 @@ jobs:
           cd "$BUILD_DIR/repo"
 
           # ---------- 1) 管理入口：LAN IP 与 Web 端口 ----------
-          LAN_IP=""
+          LAN_IP="192.168.5.1"
           PORT="80"
           if [ -f files/etc/config/network ]; then
             LAN_IP=$(sed -n "/config interface 'lan'/,/^config /p" files/etc/config/network \
-                     | grep -m1 'option ipaddr' | awk '{print $NF}' | tr -d "'" || true)
+              | grep -m1 'option ipaddr' | awk '{print $NF}' | tr -d "'" || true)
           fi
-          [ -n "$LAN_IP" ] || LAN_IP="192.168.1.1"
+          [ -n "$LAN_IP" ] || LAN_IP="192.168.5.1"
           if [ -f files/etc/config/uhttpd ]; then
             L=$(grep -m1 'listen_http' files/etc/config/uhttpd | awk '{print $NF}' || true)
             [ -n "$L" ] && PORT="${L##*:}"
           fi
 
           # ---------- 2) 账号 / 密码 ----------
-          PW_DESC="空密码（首次登录时密码框留空即可，SSH 同样免密）"
+          PW_DESC="空密码 (首次登录时密码框留空即可，SSH 同样免密) "
           if [ -f files/etc/shadow ] && [ -n "$(grep -m1 '^root:' files/etc/shadow | cut -d: -f2)" ]; then
-            PW_DESC="已设置自定义密码（公开仓库不显示明文，见 files/etc/shadow）"
+            PW_DESC="已设置自定义密码 (公开仓库不显示明文，见 files/etc/shadow) "
           fi
 
           # ---------- 3) 本次插件清单 ----------
           ENABLED=$(grep '^CONFIG_PACKAGE_.*=y' plugin-extra.config 2>/dev/null \
-                    | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort || true)
+            | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort || true)
           LUCI_APP=$(grep -oP '^CONFIG_PACKAGE_\Kluci-app-[a-z0-9.-]+' .config | sort -u || true)
           LUCI_THEME=$(grep -oP '^CONFIG_PACKAGE_\Kluci-theme-[a-z0-9.-]+' .config | sort -u || true)
           # 把多行列表压成 `a`、`b` 一行，正文更紧凑
           JOIN_E=$(printf '%s\n' "$ENABLED" | awk 'NF{printf "%s`%s`", (n++ ? "、" : ""), $0}')
           JOIN_L=$(printf '%s\n%s\n' "$LUCI_APP" "$LUCI_THEME" | awk 'NF{printf "%s`%s`", (n++ ? "、" : ""), $0}')
 
-          # ---------- 4) 完整包清单（作为附件，方便核对） ----------
+          # ---------- 4) 完整包清单 (作为附件，方便核对) ----------
           grep '^CONFIG_PACKAGE_.*=y' .config | sed 's/^CONFIG_PACKAGE_//; s/=y$//' | sort > "upload/packages-${DEVICE}.txt"
 
           # ---------- 5) 写 Markdown ----------
@@ -424,29 +393,30 @@ jobs:
             echo "| 项目 | 值 |"
             echo "|---|---|"
             echo "| 机型 | \`${DEVICE}\` |"
+            echo "| Wi-Fi 底层 | MTK 闭源 \`mtwifi\` (\`kmod-zte-mt7916-mtwifi\`) |"
             echo "| 管理地址 | http://${LAN_IP}:${PORT}/ |"
             echo "| 登录用户 | \`root\` |"
             echo "| 登录密码 | ${PW_DESC} |"
             echo "| 固件版本 | \`${VERSION}\` |"
-            echo "| 编译时间 | \`${{ steps.collect.outputs.time_human }}\` | "
-            echo "| 源码 | \`${GITHUB_REPOSITORY}\` | "
-            echo "| 触发方式 | ${{ github.event_name == 'schedule' && '定时自动编译' || '手动触发' }}（run #${GITHUB_RUN_NUMBER}） |"
+            echo "| 编译时间 | \`${{ steps.collect.outputs.time_human }}\` |"
+            echo "| 源码 | \`${GITHUB_REPOSITORY}\` |"
+            echo "| 触发方式 | 手动触发 (run #${GITHUB_RUN_NUMBER}) |"
             echo
             echo "### 编入的插件"
             echo
-            echo "- 插件清单：${JOIN_E:-（plugins.conf 未勾选额外插件，仅机型默认包）}"
+            echo "- 插件清单：${JOIN_E:-(plugins.conf 未勾选额外插件，仅机型默认包)}"
             if [ -n "$JOIN_L" ]; then echo "- LuCI 界面：${JOIN_L}"; fi
-            echo "- 完整包清单：附件 \`packages-${DEVICE}.txt\`（$(wc -l < "upload/packages-${DEVICE}.txt") 项，含机型默认包）"
+            echo "- 完整包清单：附件 \`packages-${DEVICE}.txt\` ($(wc -l < "upload/packages-${DEVICE}.txt") 项，含机型默认包) "
             echo
             echo "### 产物说明"
             echo
             for f in upload/*.bin upload/*.itb; do
               [ -f "$f" ] || continue
               case "$(basename "$f")" in
-                *squashfs-sysupgrade.bin) echo "- \`$(basename "$f")\`：系统内升级用" ;;
-                *initramfs-factory.bin)  echo "- \`$(basename "$f")\`：从原厂固件刷入用" ;;
-                *initramfs.itb)          echo "- \`$(basename "$f")\`：U-Boot / 原厂工具刷入用" ;;
-                *)                       echo "- \`$(basename "$f")\`" ;;
+                *squashfs-sysupgrade.bin) echo "- \`$(basename "$f")\`: 系统内升级用" ;;
+                *initramfs-factory.bin)   echo "- \`$(basename "$f")\`: 从原厂固件刷入用" ;;
+                *initramfs.itb)           echo "- \`$(basename "$f")\`: U-Boot / 原厂工具刷入用" ;;
+                *)                        echo "- \`$(basename "$f")\`" ;;
               esac
             done
             echo
@@ -456,7 +426,6 @@ jobs:
           ( cd upload && sha256sum * > sha256sums.txt )
           echo "--- 发布说明预览 ---"
           cat upload/release-notes.md
-
 
       - name: 上传 artifact
         if: ${{ !inputs.check_only }}
@@ -468,8 +437,7 @@ jobs:
           retention-days: 30
 
       - name: 创建 Release
-        # 手动勾了 release，或者本次是定时触发，都发 Release
-        if: ${{ (inputs.release || github.event_name == 'schedule') && !inputs.check_only }}
+        if: ${{ inputs.release && !inputs.check_only }}
         uses: softprops/action-gh-release@v2
         with:
           make_latest: true
@@ -478,7 +446,8 @@ jobs:
           files: /mnt/wrt/repo/upload/*
           fail_on_unmatched_files: true
           body_path: /mnt/wrt/repo/upload/release-notes.md
-  # 编译结束后统一清理：每个机型各保留最近 3 次（artifact / Release / dl 缓存）
+
+  # 编译结束后统一清理：保留最近 5 次 (artifact / Release / dl 缓存)
   cleanup:
     name: 清理旧产物
     needs: [prepare, build]
@@ -487,16 +456,16 @@ jobs:
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      KEEP: '3'
+      KEEP: '5'
       DEVICES: ${{ needs.prepare.outputs.devices }}
     steps:
       - name: 每个机型只保留最近 3 次
         run: |
           set -uo pipefail
-          set +e   # 清理失败不影响主任务结论
+          set +e  # 清理失败不影响主任务结论
           repo="${{ github.repository }}"
-          devs=$(echo "$DEVICES" | tr -d '[]" ' | tr ',' ' ')
-          echo "=== 保留每个机型最近 $KEEP 次：$devs ==="
+          devs=$(echo "$DEVICES" | tr -d '[]"' | tr ',' ' ')
+          echo "=== 保留每个机型最近 $KEEP 次: $devs ==="
 
           art=$(gh api "repos/$repo/actions/artifacts?per_page=100")
           rel=$(gh release list --limit 100 --json tagName,createdAt)
