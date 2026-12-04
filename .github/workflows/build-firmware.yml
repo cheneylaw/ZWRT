@@ -362,7 +362,7 @@ jobs:
             LAN_IP=$(sed -n "/config interface 'lan'/,/^config /p" files/etc/config/network \
               | grep -m1 'option ipaddr' | awk '{print $NF}' | tr -d "'" || true)
           fi
-          [ -n "$LAN_IP" ] || LAN_IP="192.168.1.1"
+          [ -n "$LAN_IP" ] || LAN_IP="192.168.5.1"
           if [ -f files/etc/config/uhttpd ]; then
             L=$(grep -m1 'listen_http' files/etc/config/uhttpd | awk '{print $NF}' || true)
             [ -n "$L" ] && PORT="${L##*:}"
@@ -447,7 +447,7 @@ jobs:
           fail_on_unmatched_files: true
           body_path: /mnt/wrt/repo/upload/release-notes.md
 
-  # 编译结束后统一清理：保留最近 3 次 (artifact / Release / dl 缓存)
+  # 编译结束后统一清理：保留最近 5 次 (artifact / Release / dl 缓存)
   cleanup:
     name: 清理旧产物
     needs: [prepare, build]
@@ -456,10 +456,10 @@ jobs:
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      KEEP: '3'
+      KEEP: '5'
       DEVICES: ${{ needs.prepare.outputs.devices }}
     steps:
-      - name: 每个机型只保留最近 3 次
+      - name: 每个机型只保留最近 5 次
         run: |
           set -uo pipefail
           set +e  # 清理失败不影响主任务结论
