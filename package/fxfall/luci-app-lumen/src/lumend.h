@@ -5,9 +5,9 @@
  *   1. Zero-copy splice(2) IPv6<->IPv4 TCP & stateful UDP port relay (relay.c)
  *   2. Non-blocking epoll + OpenSSL 3 SNI / HTTP / WebSocket reverse proxy (proxy.c)
  *   3. Native OpenSSL 3 cryptographic primitives for ACME v2 & Cloud HMAC (crypto_util.c)
- *   4. In-process libcurl HTTPS client (http_client.c)
- *   5. 23-Provider DNS API driver (dns_api.c)
- *   6. UCI -> nftables/lumend compiler, DDNS & RFC 8555 ACME v2 engine (ctl_ops.c)
+ *   4. Zero-libcurl OpenSSL 3 HTTPS client (http_client.c)
+ *   5. 22+1 Provider DNS API driver (dns_cloud_a.c, dns_cloud_b.c, dns_rest.c)
+ *   6. UCI -> nftables/lumend compiler, DDNS & RFC 8555 ACME v2 engine (cfg_compile.c, acme_ddns.c)
  */
 #ifndef LUMEND_H
 #define LUMEND_H
@@ -22,31 +22,33 @@
 #include <openssl/ssl.h>
 #include <json-c/json.h>
 
-#define LUMEN_VERSION          "1.0.0"
-#define LUMEN_RUNTIME_DIR      "/var/run/lumen"
-#define LUMEN_ETC_DIR          "/etc/lumen"
-#define LUMEN_DEFAULT_CONF     "/var/run/lumen/lumend.conf"
-#define LUMEN_DEFAULT_STATS    "/var/run/lumen/stats.json"
-#define LUMEN_DEFAULT_PID      "/var/run/lumen/lumend.pid"
-#define LUMEN_DEFAULT_LOG      "/var/run/lumen/lumen.log"
-#define LUMEN_ACME_HTTP01_DIR  "/var/run/lumen/acme-http01"
-#define LUMEN_NFT_MAIN         "/var/run/lumen/nftables.nft"
-#define LUMEN_NFT_FW4_IN       "/var/run/lumen/fw4-input.nft"
-#define LUMEN_NFT_FW4_FWD      "/var/run/lumen/fw4-forward.nft"
-#define LUMEN_DDNS_STATE       "/etc/lumen/state/ddns.json"
-#define LUMEN_CERT_STATE       "/etc/lumen/state/certs.json"
+#define LUMEN_VERSION            "1.2.1"
+#define LUMEN_RUNTIME_DIR        "/var/run/lumen"
+#define LUMEN_ETC_DIR            "/etc/lumen"
+#define LUMEN_DEFAULT_CONF       "/var/run/lumen/lumend.conf"
+#define LUMEN_DEFAULT_STATS      "/var/run/lumen/stats.json"
+#define LUMEN_DEFAULT_PID        "/var/run/lumen/lumend.pid"
+#define LUMEN_DEFAULT_LOG        "/var/run/lumen/lumen.log"
+#define LUMEN_ACME_HTTP01_DIR    "/var/run/lumen/acme-http01"
+#define LUMEN_ACME_JOB_STATE     "/var/run/lumen/acme_job.json"
+#define LUMEN_NFT_MAIN           "/var/run/lumen/nftables.nft"
+#define LUMEN_NFT_FW4_IN         "/var/run/lumen/fw4-input.nft"
+#define LUMEN_NFT_FW4_FWD        "/var/run/lumen/fw4-forward.nft"
+#define LUMEN_DDNS_STATE         "/etc/lumen/state/ddns.json"
+#define LUMEN_CERT_STATE         "/etc/lumen/state/certs.json"
 
-#define LUMEN_MAX_ACL          32
-#define LUMEN_MAX_RELAYS       128
-#define LUMEN_MAX_CERTS        64
-#define LUMEN_MAX_PROXY_RULES  128
-#define LUMEN_MAX_PROXY_PORTS  32
-#define LUMEN_MAX_CONNS        1024
-#define LUMEN_MAX_UDP_SESSIONS 512
+#define LUMEN_MAX_ACL            64
+#define LUMEN_MAX_RELAYS         128
+#define LUMEN_MAX_CERTS          64
+#define LUMEN_MAX_CERT_DOMAINS   32
+#define LUMEN_MAX_PROXY_RULES    128
+#define LUMEN_MAX_PROXY_PORTS    32
+#define LUMEN_MAX_CONNS          1024
+#define LUMEN_MAX_UDP_SESSIONS   512
 
-#define LUMEN_HDR_BUF_SIZE     16384
-#define LUMEN_IO_BUF_SIZE      16384
-#define LUMEN_SPLICE_CHUNK     65536
+#define LUMEN_HDR_BUF_SIZE       16384
+#define LUMEN_IO_BUF_SIZE        32768
+#define LUMEN_SPLICE_CHUNK       65536
 
 typedef enum {
 	LUMEN_FAM_DUAL = 0,
@@ -78,9 +80,9 @@ typedef struct {
 } lumen_ev_tag_t;
 
 typedef struct {
-	int family;
-	uint8_t addr[16];
+	uint8_t family;
 	uint8_t prefix_len;
+	uint8_t addr[16];
 } lumen_cidr_t;
 
 typedef struct {
@@ -105,7 +107,7 @@ typedef struct {
 	char cert_path[256];
 	char key_path[256];
 	SSL_CTX *ctx;
-	char domains[16][128];
+	char domains[LUMEN_MAX_CERT_DOMAINS][128];
 	int domain_count;
 } lumen_cert_entry_t;
 
@@ -122,6 +124,7 @@ typedef struct {
 	char cert_id[64];
 	char domain[128];
 	char path_prefix[128];
+	bool strip_prefix;
 	lumen_proxy_mode_t mode;
 	bool backend_tls;
 	bool tls_insecure;
@@ -132,6 +135,8 @@ typedef struct {
 	char host_override[128];
 	char basic_auth_b64[192];
 	lumen_acl_t acl;
+	bool acl_reject_close;
+	char custom_headers[512]; /* '|'-delimited "Header-Name: value" entries */
 } lumen_proxy_rule_t;
 
 typedef struct {
@@ -142,14 +147,35 @@ typedef struct {
 	int udp_idle_sec;
 
 	int relay_count;
-	lumen_relay_cfg_t relays[LUMEN_MAX_RELAYS];
+	lumen_relay_cfg_t *relays;
 
 	int cert_count;
-	lumen_cert_entry_t certs[LUMEN_MAX_CERTS];
+	lumen_cert_entry_t *certs;
 
 	int proxy_count;
-	lumen_proxy_rule_t proxies[LUMEN_MAX_PROXY_RULES];
+	lumen_proxy_rule_t *proxies;
 } lumen_config_t;
+
+typedef struct {
+	char log_file[256];
+	char stats_file[256];
+	int tcp_idle_sec;
+	int udp_idle_sec;
+	int relay_count;
+	int cert_count;
+	int proxy_count;
+} lumen_runtime_meta_t;
+
+#define LUMEN_MAX_BIND_STATUS 64
+
+typedef struct {
+	uint16_t port;
+	char kind[12];   /* "proxy" | "relay" */
+	char proto[8];   /* "tcp" | "udp" */
+	bool ok;
+	bool v6_fallback_only;
+	char error[64];
+} lumen_bind_info_t;
 
 typedef struct {
 	uint64_t relay_tcp_total;
@@ -161,6 +187,9 @@ typedef struct {
 	uint64_t proxy_bytes;
 	uint64_t acl_drops;
 	time_t start_time;
+
+	int bind_count;
+	lumen_bind_info_t binds[LUMEN_MAX_BIND_STATUS];
 } lumen_metrics_t;
 
 typedef struct {
@@ -196,6 +225,9 @@ bool lumen_acl_check(const lumen_acl_t *acl, const struct sockaddr_storage *peer
 void lumen_format_addr(const struct sockaddr_storage *ss, char *ip_buf, size_t ip_len, uint16_t *port_out);
 int lumen_resolve_target(const char *host, uint16_t port, int pref_family, struct sockaddr_storage *out, socklen_t *out_len);
 int lumen_bind_listener(lumen_family_t fam, uint16_t port, int socktype);
+int lumen_bind_listener_ex(lumen_family_t fam, uint16_t port, int socktype, bool *v6_fallback_out);
+void lumen_record_bind_status(const char *kind, const char *proto, uint16_t port, bool ok, bool v6_fb, const char *err);
+void lumen_clear_bind_status(const char *kind);
 int lumen_set_nonblock_cloexec(int fd);
 
 /* HTTP Client (http_client.c) */
@@ -219,12 +251,12 @@ SSL_CTX *lumen_create_fallback_ssl_ctx(void);
 SSL_CTX *lumen_create_cert_ssl_ctx(const char *cert_path, const char *key_path, char domains[][128], int *domain_cnt, int max_domains);
 SSL_CTX *lumen_create_client_ssl_ctx(bool insecure);
 
-/* 23-Provider DNS Driver (dns_api.c) */
+/* 22+1 Provider DNS Driver */
 int lumen_dns_record_op(bool is_delete, const char *prov, const char *id, const char *secret,
                         const char *ext_param, const char *root, const char *rr, const char *fqdn,
                         const char *rtype, const char *value, int ttl, char *err_buf, size_t err_sz);
 
-/* Control Plane Subcommands: compile, status, ddns-sync, acme-issue, acme-renew-all, save-manual-cert (ctl_ops.c) */
+/* Control Plane Subcommands: compile, status, ddns-sync, acme-issue, acme-renew-all, save-manual-cert */
 int lumen_ctl_dispatch(const char *subcmd, int argc, char **argv);
 
 /* Relay & Proxy Engines (relay.c, proxy.c) */

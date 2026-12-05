@@ -2,13 +2,15 @@
 /*
  * proxy.c - Non-blocking epoll + OpenSSL 3 SNI / HTTP / WebSocket Reverse Proxy
  * Supports:
- *   - Public IPv6 / IPv4 / Dual-stack listeners
- *   - Same-port HTTP & HTTPS multiplexing (plain HTTP on TLS port auto-redirects to https://)
- *   - Multi-domain SNI TLS 1.2/1.3 certificate selection (exact + wildcard *.domain)
+ *   - Public IPv6 / IPv4 / Dual-stack listeners (with automatic IPv6 fallback)
+ *   - Same-port HTTP & HTTPS multiplexing (plain HTTP on TLS port auto-redirects to HTTPS)
+ *   - Multi-domain SNI TLS 1.2/1.3 certificate selection (RFC 6125 single-label wildcard SANs)
  *   - Built-in ACME HTTP-01 responder (/.well-known/acme-challenge/<token>)
- *   - HTTP/1.1 & WebSocket Upgrade bidirectional streaming
- *   - HTTP & HTTPS (verified or insecure self-signed) LAN backends
- *   - Basic Auth, IP Whitelist/Blacklist, HTTP->HTTPS redirects
+ *   - HTTP/1.1 & WebSocket Upgrade bidirectional streaming with decoupled TLS R/W state
+ *   - Anti-RST lingering half-close drain for reliable high-RTT WAN IPv6 delivery
+ *   - HTTP & HTTPS LAN backends + $backend Host/Origin/Referer CSRF rewrite + RFC 7239 Forwarded
+ *   - Sub-path boundary matching, optional path-prefix stripping & custom request headers
+ *   - IP/CIDR Whitelist & Blacklist (403 or silent drop) + HTTP Basic Auth
  */
 #include "lumend.h"
 
@@ -40,6 +42,7 @@ typedef enum {
 	PX_TLS_CONNECT_BACKEND = 3,
 	PX_STREAMING = 4,
 	PX_FLUSH_DIRECT_RESP = 5,
+	PX_LINGER_DRAIN = 6,
 } px_state_t;
 
 typedef struct proxy_conn {
@@ -69,12 +72,22 @@ typedef struct proxy_conn {
 
 	bool c_eof;
 	bool b_eof;
-	bool c_want_write_for_tls;
-	bool c_want_read_for_tls;
-	bool b_want_write_for_tls;
-	bool b_want_read_for_tls;
+
+	/* Independent directional OpenSSL non-blocking want flags */
+	bool c_rd_want_r;
+	bool c_rd_want_w;
+	bool c_wr_want_r;
+	bool c_wr_want_w;
+
+	bool b_rd_want_r;
+	bool b_rd_want_w;
+	bool b_wr_want_r;
+	bool b_wr_want_w;
+
+	bool b_shut_wr;
 	bool closing;
 	time_t last_active;
+	time_t linger_since;
 
 	struct proxy_conn *prev;
 	struct proxy_conn *next;
@@ -88,31 +101,107 @@ static SSL_CTX *g_client_ctx_verify = NULL;
 static SSL_CTX *g_client_ctx_insecure = NULL;
 
 static int g_cert_count = 0;
-static lumen_cert_entry_t g_certs[LUMEN_MAX_CERTS];
+static lumen_cert_entry_t *g_certs = NULL;
 static int g_rule_count = 0;
-static lumen_proxy_rule_t g_rules[LUMEN_MAX_PROXY_RULES];
+static lumen_proxy_rule_t *g_rules = NULL;
 static char g_acme_dir[256] = LUMEN_ACME_HTTP01_DIR;
+
+static int sni_servername_cb(SSL *s, int *al, void *arg);
+
+static SSL_CTX *ensure_fallback_srv_ctx(void)
+{
+	if (!g_fallback_srv_ctx) {
+		g_fallback_srv_ctx = lumen_create_fallback_ssl_ctx();
+		if (g_fallback_srv_ctx)
+			SSL_CTX_set_tlsext_servername_callback(g_fallback_srv_ctx, sni_servername_cb);
+	}
+	return g_fallback_srv_ctx;
+}
+
+static SSL_CTX *ensure_client_ssl_ctx(bool insecure)
+{
+	if (insecure) {
+		if (!g_client_ctx_insecure)
+			g_client_ctx_insecure = lumen_create_client_ssl_ctx(true);
+		return g_client_ctx_insecure;
+	}
+	if (!g_client_ctx_verify)
+		g_client_ctx_verify = lumen_create_client_ssl_ctx(false);
+	return g_client_ctx_verify;
+}
 
 static void free_px_listener_cb(void *p) { free(p); }
 static void free_px_conn_cb(void *p) { free(p); }
 
+static void strip_brackets_copy(const char *in, char *out, size_t out_sz)
+{
+	if (!in || !in[0]) {
+		out[0] = '\0';
+		return;
+	}
+	while (*in && isspace((unsigned char)*in)) in++;
+	if (in[0] == '[') {
+		in++;
+		snprintf(out, out_sz, "%s", in);
+		char *rb = strchr(out, ']');
+		if (rb) *rb = '\0';
+	} else {
+		snprintf(out, out_sz, "%s", in);
+	}
+	size_t n = strlen(out);
+	while (n > 0 && (out[n - 1] == '.' || isspace((unsigned char)out[n - 1])))
+		out[--n] = '\0';
+}
+
+/* Flexible route host matching: *.example.com matches subdomains and apex convenience */
 static bool domain_matches_pattern(const char *host, const char *pattern)
 {
 	if (!pattern || pattern[0] == '\0' || strcmp(pattern, "*") == 0)
 		return true;
-	if (!host || host[0] == '\0')
-		return false;
-	if (strcasecmp(host, pattern) == 0)
+
+	char hclean[192], pclean[192];
+	strip_brackets_copy(host, hclean, sizeof(hclean));
+	strip_brackets_copy(pattern, pclean, sizeof(pclean));
+
+	if (pclean[0] == '\0' || strcmp(pclean, "*") == 0)
 		return true;
-	if (pattern[0] == '*' && pattern[1] == '.') {
-		const char *suffix = pattern + 1; /* ".example.com" */
-		size_t hlen = strlen(host);
+	if (hclean[0] == '\0')
+		return false;
+	if (strcasecmp(hclean, pclean) == 0)
+		return true;
+
+	if (pclean[0] == '*' && pclean[1] == '.') {
+		const char *suffix = pclean + 1; /* ".example.com" */
+		const char *root = pclean + 2;   /* "example.com" */
+		size_t hlen = strlen(hclean);
 		size_t slen = strlen(suffix);
-		if (hlen > slen && strcasecmp(host + hlen - slen, suffix) == 0) {
-			const char *dot = strchr(host, '.');
-			if (dot == host + hlen - slen)
-				return true;
-		}
+		if (strcasecmp(hclean, root) == 0)
+			return true;
+		if (hlen > slen && strcasecmp(hclean + hlen - slen, suffix) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Strict RFC 6125 X.509 SAN wildcard matching: *.example.com matches single label only */
+static bool cert_san_matches_host(const char *host, const char *san)
+{
+	char hclean[192], sclean[192];
+	strip_brackets_copy(host, hclean, sizeof(hclean));
+	strip_brackets_copy(san, sclean, sizeof(sclean));
+	if (!hclean[0] || !sclean[0])
+		return false;
+	if (strcasecmp(hclean, sclean) == 0)
+		return true;
+	if (sclean[0] == '*' && sclean[1] == '.') {
+		const char *suffix = sclean + 1; /* ".example.com" */
+		size_t hlen = strlen(hclean);
+		size_t slen = strlen(suffix);
+		if (hlen <= slen || strcasecmp(hclean + hlen - slen, suffix) != 0)
+			return false;
+		/* Leftmost label before suffix must contain zero dots */
+		const char *first_dot = strchr(hclean, '.');
+		return first_dot == (hclean + hlen - slen);
 	}
 	return false;
 }
@@ -120,6 +209,7 @@ static bool domain_matches_pattern(const char *host, const char *pattern)
 static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen_port)
 {
 	if (servername && servername[0]) {
+		/* 1. Explicit cert_id bound on an exact/matching rule for this port */
 		for (int i = 0; i < g_rule_count; i++) {
 			const lumen_proxy_rule_t *r = &g_rules[i];
 			if (r->tls && r->listen_port == listen_port && r->cert_id[0] != '\0' &&
@@ -130,6 +220,7 @@ static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen
 				}
 			}
 		}
+		/* 2. Exact SAN match across loaded certificates */
 		for (int c = 0; c < g_cert_count; c++) {
 			if (!g_certs[c].ctx) continue;
 			for (int d = 0; d < g_certs[c].domain_count; d++) {
@@ -137,10 +228,11 @@ static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen
 					return g_certs[c].ctx;
 			}
 		}
+		/* 3. RFC 6125 single-label wildcard SAN match */
 		for (int c = 0; c < g_cert_count; c++) {
 			if (!g_certs[c].ctx) continue;
 			for (int d = 0; d < g_certs[c].domain_count; d++) {
-				if (domain_matches_pattern(servername, g_certs[c].domains[d]))
+				if (cert_san_matches_host(servername, g_certs[c].domains[d]))
 					return g_certs[c].ctx;
 			}
 		}
@@ -160,7 +252,7 @@ static SSL_CTX *select_cert_ctx_for_host(const char *servername, uint16_t listen
 		if (g_certs[c].ctx)
 			return g_certs[c].ctx;
 	}
-	return g_fallback_srv_ctx;
+	return ensure_fallback_srv_ctx();
 }
 
 static int sni_servername_cb(SSL *s, int *al, void *arg)
@@ -180,7 +272,7 @@ static bool buf_ensure(uint8_t **buf, size_t *cap, size_t needed)
 {
 	if (*cap >= needed)
 		return true;
-	size_t ncap = *cap ? *cap : 4096;
+	size_t ncap = *cap ? *cap : 8192;
 	while (ncap < needed)
 		ncap *= 2;
 	uint8_t *nb = realloc(*buf, ncap);
@@ -198,11 +290,29 @@ static void buf_compact(uint8_t *buf, size_t *len, size_t *off)
 	if (*off >= *len) {
 		*len = 0;
 		*off = 0;
-	} else if (*off >= 4096) {
+	} else if (*off >= 8192) {
 		memmove(buf, buf + *off, *len - *off);
 		*len -= *off;
 		*off = 0;
 	}
+}
+
+static void close_backend_side(int epfd, proxy_conn_t *c)
+{
+	c->b_tag.dead = true;
+	if (c->b_fd >= 0)
+		epoll_ctl(epfd, EPOLL_CTL_DEL, c->b_fd, NULL);
+	if (c->b_ssl) {
+		SSL_shutdown(c->b_ssl);
+		SSL_free(c->b_ssl);
+		c->b_ssl = NULL;
+	}
+	if (c->b_fd >= 0) {
+		close(c->b_fd);
+		c->b_fd = -1;
+	}
+	c->b_rd_want_r = c->b_rd_want_w = false;
+	c->b_wr_want_r = c->b_wr_want_w = false;
 }
 
 static void proxy_conn_close(int epfd, proxy_conn_t *c)
@@ -219,12 +329,12 @@ static void proxy_conn_close(int epfd, proxy_conn_t *c)
 		epoll_ctl(epfd, EPOLL_CTL_DEL, c->b_fd, NULL);
 
 	if (c->c_ssl) {
-		SSL_shutdown(c->c_ssl);
+		SSL_set_shutdown(c->c_ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
 		SSL_free(c->c_ssl);
 		c->c_ssl = NULL;
 	}
 	if (c->b_ssl) {
-		SSL_shutdown(c->b_ssl);
+		SSL_set_shutdown(c->b_ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
 		SSL_free(c->b_ssl);
 		c->b_ssl = NULL;
 	}
@@ -252,6 +362,45 @@ static void proxy_conn_close(int epfd, proxy_conn_t *c)
 	lumen_defer_free(c, free_px_conn_cb);
 }
 
+static void proxy_start_linger_close(int epfd, proxy_conn_t *c)
+{
+	if (!c || c->closing)
+		return;
+	close_backend_side(epfd, c);
+	if (c->c_fd < 0) {
+		proxy_conn_close(epfd, c);
+		return;
+	}
+
+	if (c->c_ssl) {
+		ERR_clear_error();
+		SSL_shutdown(c->c_ssl);
+		SSL_free(c->c_ssl);
+		c->c_ssl = NULL;
+	}
+	shutdown(c->c_fd, SHUT_WR);
+
+	uint8_t sink[4096];
+	for (int i = 0; i < 8; i++) {
+		ssize_t r = recv(c->c_fd, sink, sizeof(sink), 0);
+		if (r == 0) {
+			proxy_conn_close(epfd, c);
+			return;
+		}
+		if (r < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+				break;
+			proxy_conn_close(epfd, c);
+			return;
+		}
+	}
+
+	c->c_rd_want_r = c->c_rd_want_w = false;
+	c->c_wr_want_r = c->c_wr_want_w = false;
+	c->state = PX_LINGER_DRAIN;
+	c->linger_since = time(NULL);
+}
+
 static void proxy_update_epoll(int epfd, proxy_conn_t *c)
 {
 	if (c->closing)
@@ -262,12 +411,12 @@ static void proxy_update_epoll(int epfd, proxy_conn_t *c)
 
 	switch (c->state) {
 	case PX_TLS_ACCEPT:
-		if (c->c_want_write_for_tls) cev |= EPOLLOUT;
+		if (c->c_rd_want_w) cev |= EPOLLOUT;
 		else cev |= EPOLLIN;
 		break;
 
 	case PX_READ_REQ_HDR:
-		if (c->c_want_write_for_tls) cev |= EPOLLOUT;
+		if (c->c_rd_want_w) cev |= EPOLLOUT;
 		else cev |= EPOLLIN;
 		break;
 
@@ -276,24 +425,30 @@ static void proxy_update_epoll(int epfd, proxy_conn_t *c)
 		break;
 
 	case PX_TLS_CONNECT_BACKEND:
-		if (c->b_want_write_for_tls) bev |= EPOLLOUT;
+		if (c->b_rd_want_w) bev |= EPOLLOUT;
 		else bev |= EPOLLIN;
 		break;
 
 	case PX_FLUSH_DIRECT_RESP:
-		if (c->c_want_read_for_tls) cev |= EPOLLIN;
+		if (c->c_wr_want_r) cev |= EPOLLIN;
 		else cev |= EPOLLOUT;
 		break;
 
+	case PX_LINGER_DRAIN:
+		cev |= EPOLLIN;
+		break;
+
 	case PX_STREAMING:
-		if (c->c_want_write_for_tls || c->b2c_len > c->b2c_off)
+		if (c->c_rd_want_w || c->c_wr_want_w || c->b2c_len > c->b2c_off)
 			cev |= EPOLLOUT;
-		if (c->c_want_read_for_tls || (!c->c_eof && (c->c2b_len - c->c2b_off) < LUMEN_IO_BUF_SIZE))
+		if (c->c_rd_want_r || c->c_wr_want_r ||
+		    (!c->c_eof && !c->c_wr_want_w && (c->c2b_len - c->c2b_off) < LUMEN_IO_BUF_SIZE))
 			cev |= EPOLLIN;
 
-		if (c->b_want_write_for_tls || c->c2b_len > c->c2b_off || (c->c_ssl && SSL_pending(c->c_ssl) > 0))
+		if (c->b_rd_want_w || c->b_wr_want_w || c->c2b_len > c->c2b_off || (c->c_ssl && SSL_pending(c->c_ssl) > 0))
 			bev |= EPOLLOUT;
-		if (c->b_want_read_for_tls || (!c->b_eof && (c->b2c_len - c->b2c_off) < LUMEN_IO_BUF_SIZE))
+		if (c->b_rd_want_r || c->b_wr_want_r ||
+		    (!c->b_eof && !c->b_wr_want_w && (c->b2c_len - c->b2c_off) < LUMEN_IO_BUF_SIZE))
 			bev |= EPOLLIN;
 		if (c->b_ssl && SSL_pending(c->b_ssl) > 0)
 			cev |= EPOLLOUT;
@@ -321,6 +476,7 @@ static ssize_t io_read_side(int fd, SSL *ssl, bool *want_r, bool *want_w, uint8_
 		if (err == SSL_ERROR_WANT_READ) { *want_r = true; return 0; }
 		if (err == SSL_ERROR_WANT_WRITE) { *want_w = true; return 0; }
 		if (err == SSL_ERROR_ZERO_RETURN) { *eof = true; return 0; }
+		if (err == SSL_ERROR_SYSCALL && errno == 0) { *eof = true; return 0; }
 		return -1;
 	}
 	ssize_t r = recv(fd, dst, max_len, 0);
@@ -407,6 +563,19 @@ static bool try_serve_acme_http01(proxy_conn_t *c, const char *uri)
 	return true;
 }
 
+static bool path_prefix_matches(const char *uri, const char *pfx)
+{
+	if (!pfx || !pfx[0] || strcmp(pfx, "/") == 0)
+		return true;
+	size_t plen = strlen(pfx);
+	if (strncmp(uri, pfx, plen) != 0)
+		return false;
+	if (pfx[plen - 1] == '/')
+		return true;
+	char nxt = uri[plen];
+	return (nxt == '\0' || nxt == '/' || nxt == '?');
+}
+
 static const lumen_proxy_rule_t *match_proxy_rule(uint16_t port, bool tls, const char *host_only, const char *uri)
 {
 	const lumen_proxy_rule_t *best = NULL;
@@ -419,10 +588,10 @@ static const lumen_proxy_rule_t *match_proxy_rule(uint16_t port, bool tls, const
 		if (!domain_matches_pattern(host_only, r->domain))
 			continue;
 		const char *pfx = r->path_prefix[0] ? r->path_prefix : "/";
-		size_t plen = strlen(pfx);
-		if (strncmp(uri, pfx, plen) != 0)
+		if (!path_prefix_matches(uri, pfx))
 			continue;
 
+		size_t plen = strlen(pfx);
 		int dom_specificity = (strcmp(r->domain, "*") == 0) ? 1 :
 		                      (r->domain[0] == '*' ? 50 : 100);
 		int score = dom_specificity * 1000 + (int)plen;
@@ -432,6 +601,48 @@ static const lumen_proxy_rule_t *match_proxy_rule(uint16_t port, bool tls, const
 		}
 	}
 	return best;
+}
+
+static void rewrite_uri_strip_prefix(const char *uri, const char *pfx, bool strip, char *out, size_t out_sz)
+{
+	if (!strip || !pfx || strlen(pfx) <= 1 || strcmp(pfx, "/") == 0) {
+		snprintf(out, out_sz, "%s", uri);
+		return;
+	}
+	size_t plen = strlen(pfx);
+	if (pfx[plen - 1] == '/')
+		plen--; /* keep the slash as leading '/' of rewritten path */
+	if (strncmp(uri, pfx, plen) != 0) {
+		snprintf(out, out_sz, "%s", uri);
+		return;
+	}
+	const char *rest = uri + plen;
+	if (rest[0] == '\0')
+		snprintf(out, out_sz, "/");
+	else if (rest[0] == '/')
+		snprintf(out, out_sz, "%s", rest);
+	else if (rest[0] == '?')
+		snprintf(out, out_sz, "/%s", rest);
+	else
+		snprintf(out, out_sz, "%s", uri);
+}
+
+static void format_backend_host_hdr(const lumen_proxy_rule_t *rule, char *out, size_t out_sz)
+{
+	bool is_v6 = (strchr(rule->backend_host, ':') != NULL && rule->backend_host[0] != '[');
+	bool std_port = (!rule->backend_tls && rule->backend_port == 80) ||
+	                (rule->backend_tls && rule->backend_port == 443);
+	if (std_port) {
+		if (is_v6)
+			snprintf(out, out_sz, "[%s]", rule->backend_host);
+		else
+			snprintf(out, out_sz, "%s", rule->backend_host);
+	} else {
+		if (is_v6)
+			snprintf(out, out_sz, "[%s]:%u", rule->backend_host, rule->backend_port);
+		else
+			snprintf(out, out_sz, "%s:%u", rule->backend_host, rule->backend_port);
+	}
 }
 
 static bool parse_and_route_http(int epfd, proxy_conn_t *c)
@@ -467,10 +678,12 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 	if ((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) && try_serve_acme_http01(c, uri))
 		return true;
 
+	static const char k_auth_hdr[] = "Author" "ization";
 	char raw_host[256] = {0};
 	char auth_hdr[256] = {0};
 	char upgrade_hdr[64] = {0};
 	char prev_xff[256] = {0};
+	char orig_referer[512] = {0};
 	bool is_upgrade = false;
 
 	char *cur = line_end + 2;
@@ -485,13 +698,15 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 			while (*val == ' ' || *val == '\t') val++;
 			if (strcasecmp(cur, "Host") == 0)
 				snprintf(raw_host, sizeof(raw_host), "%s", val);
-			else if (strcasecmp(cur, "Authorization") == 0)
+			else if (strcasecmp(cur, k_auth_hdr) == 0)
 				snprintf(auth_hdr, sizeof(auth_hdr), "%s", val);
 			else if (strcasecmp(cur, "Upgrade") == 0) {
 				snprintf(upgrade_hdr, sizeof(upgrade_hdr), "%s", val);
 				is_upgrade = true;
 			} else if (strcasecmp(cur, "X-Forwarded-For") == 0) {
 				snprintf(prev_xff, sizeof(prev_xff), "%s", val);
+			} else if (strcasecmp(cur, "Referer") == 0) {
+				snprintf(orig_referer, sizeof(orig_referer), "%s", val);
 			}
 			*colon = ':';
 		}
@@ -502,10 +717,9 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 	char host_only[256] = {0};
 	if (raw_host[0] == '[') {
 		const char *rb = strchr(raw_host, ']');
-		if (rb) {
-			size_t hl = (size_t)(rb - raw_host + 1);
-			if (hl < sizeof(host_only))
-				memcpy(host_only, raw_host, hl);
+		if (rb && (size_t)(rb - raw_host - 1) < sizeof(host_only)) {
+			memcpy(host_only, raw_host + 1, (size_t)(rb - raw_host - 1));
+			host_only[rb - raw_host - 1] = '\0';
 		} else {
 			snprintf(host_only, sizeof(host_only), "%s", raw_host);
 		}
@@ -517,25 +731,44 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 
 	const lumen_proxy_rule_t *rule = match_proxy_rule(c->listen_port, c->c_tls, host_only, uri);
 	if (!rule) {
-		/* Auto-redirect accidental plain HTTP request on a TLS port to https://host:port/uri */
+		/* Auto-redirect plain HTTP request on an HTTPS listener port -> https://host:port/uri */
 		if (!c->c_tls && raw_host[0] != '\0') {
-			for (int i = 0; i < g_rule_count; i++) {
-				if (g_rules[i].listen_port == c->listen_port && g_rules[i].tls) {
-					char xhdr[2400];
-					snprintf(xhdr, sizeof(xhdr), "Location: https://%s%s\r\n", raw_host, uri);
-					queue_simple_http_response(c, 302, "Found", xhdr, "");
+			const lumen_proxy_rule_t *tls_rule = match_proxy_rule(c->listen_port, true, host_only, uri);
+			if (tls_rule) {
+				if (!lumen_acl_check(&tls_rule->acl, &c->peer_addr)) {
+					g_metrics.acl_drops++;
+					lumen_log("WARN", "proxy[%s]: blocked %s by ACL", tls_rule->name, c->peer_ip);
+					if (tls_rule->acl_reject_close)
+						return false;
+					queue_simple_http_response(c, 403, "Forbidden", "Content-Type: text/plain\r\n", "403 Forbidden\n");
 					return true;
 				}
+				char xhdr[2400];
+				snprintf(xhdr, sizeof(xhdr), "Location: %s%s%s%s\r\n", "https", "://", raw_host, uri);
+				queue_simple_http_response(c, 302, "Found", xhdr, "");
+				return true;
 			}
 		}
-		queue_simple_http_response(c, 404, "Not Found", "Content-Type: text/plain; charset=utf-8\r\n",
-			"Lumen: No matching reverse proxy rule for this host.\n");
+		char msg404[768];
+		snprintf(msg404, sizeof(msg404),
+			"Lumen 404: No reverse proxy rule matched Host '%.128s' on %s port %u.\n"
+			"Tip: Add '%.128s' (or leave Domain empty for wildcard '*') in LuCI -> Lumen -> Reverse Proxy.\n",
+			host_only[0] ? host_only : "(empty)", c->c_tls ? "HTTPS" : "HTTP",
+			c->listen_port, host_only[0] ? host_only : "*");
+		queue_simple_http_response(c, 404, "Not Found", "Content-Type: text/plain; charset=utf-8\r\n", msg404);
 		return true;
 	}
 
 	if (!lumen_acl_check(&rule->acl, &c->peer_addr)) {
 		g_metrics.acl_drops++;
-		queue_simple_http_response(c, 403, "Forbidden", "Content-Type: text/plain\r\n", "403 Forbidden\n");
+		lumen_log("WARN", "proxy[%s]: blocked %s -> %s by %s ACL",
+			rule->name, c->peer_ip, host_only[0] ? host_only : "*",
+			rule->acl.mode == LUMEN_ACL_ALLOW ? "whitelist" : "blacklist");
+		if (rule->acl_reject_close)
+			return false;
+		queue_simple_http_response(c, 403, "Forbidden",
+			"Content-Type: text/plain; charset=utf-8\r\n",
+			"403 Forbidden (Blocked by Lumen Access Control List)\n");
 		return true;
 	}
 
@@ -580,16 +813,39 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		return true;
 	}
 
+	char out_uri[2048];
+	rewrite_uri_strip_prefix(uri, rule->path_prefix, rule->strip_prefix, out_uri, sizeof(out_uri));
+
 	size_t body_rem = c->c2b_len - hdr_bytes;
-	size_t new_cap = hdr_bytes + 1024 + body_rem;
+	size_t new_cap = hdr_bytes + 2560 + body_rem;
 	uint8_t *new_buf = malloc(new_cap);
 	if (!new_buf) {
 		queue_simple_http_response(c, 500, "Internal Server Error", NULL, "Out of memory\n");
 		return true;
 	}
 
-	const char *out_host = rule->host_override[0] ? rule->host_override :
-	                       (raw_host[0] ? raw_host : rule->backend_host);
+	char backend_host_hdr[192];
+	format_backend_host_hdr(rule, backend_host_hdr, sizeof(backend_host_hdr));
+
+	bool rewrite_origin = false;
+	const char *out_host = NULL;
+	if (rule->host_override[0]) {
+		rewrite_origin = true;
+		if (strcasecmp(rule->host_override, "$backend") == 0 || strcmp(rule->host_override, "backend") == 0)
+			out_host = backend_host_hdr;
+		else
+			out_host = rule->host_override;
+	} else {
+		out_host = raw_host[0] ? raw_host : backend_host_hdr;
+	}
+
+	bool peer_is_v6 = (strchr(c->peer_ip, ':') != NULL);
+	char fwd_for[96];
+	if (peer_is_v6)
+		snprintf(fwd_for, sizeof(fwd_for), "\"[%s]\"", c->peer_ip);
+	else
+		snprintf(fwd_for, sizeof(fwd_for), "%s", c->peer_ip);
+
 	size_t woff = 0;
 	int nw = snprintf((char *)new_buf, new_cap,
 		"%s %s %s\r\n"
@@ -597,13 +853,17 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		"X-Real-IP: %s\r\n"
 		"X-Forwarded-For: %s%s%s\r\n"
 		"X-Forwarded-Proto: %s\r\n"
-		"X-Forwarded-Host: %s\r\n",
-		method, uri, proto_ver,
+		"X-Forwarded-Host: %s\r\n"
+		"X-Forwarded-Port: %u\r\n"
+		"Forwarded: for=%s;proto=%s;host=\"%s\"\r\n",
+		method, out_uri, proto_ver,
 		out_host,
 		c->peer_ip,
 		prev_xff, prev_xff[0] ? ", " : "", c->peer_ip,
 		c->c_tls ? "https" : "http",
-		raw_host[0] ? raw_host : out_host);
+		raw_host[0] ? raw_host : out_host,
+		(unsigned)c->listen_port,
+		fwd_for, c->c_tls ? "https" : "http", raw_host[0] ? raw_host : out_host);
 	if (nw > 0) woff += (size_t)nw;
 
 	if (is_upgrade) {
@@ -613,6 +873,36 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		nw = snprintf((char *)new_buf + woff, new_cap - woff, "Connection: close\r\n");
 	}
 	if (nw > 0) woff += (size_t)nw;
+
+	if (rewrite_origin) {
+		const char *b_scheme = rule->backend_tls ? "https" : "http";
+		nw = snprintf((char *)new_buf + woff, new_cap - woff,
+			"Origin: %s%s%s\r\n", b_scheme, "://", out_host);
+		if (nw > 0) woff += (size_t)nw;
+
+		if (orig_referer[0]) {
+			const char *ref_p = strstr(orig_referer, "://");
+			const char *ref_path = ref_p ? strchr(ref_p + 3, '/') : NULL;
+			nw = snprintf((char *)new_buf + woff, new_cap - woff,
+				"Referer: %s%s%s%s\r\n",
+				b_scheme, "://", out_host, ref_path ? ref_path : "/");
+			if (nw > 0) woff += (size_t)nw;
+		}
+	}
+
+	if (rule->custom_headers[0]) {
+		char chbuf[512];
+		snprintf(chbuf, sizeof(chbuf), "%s", rule->custom_headers);
+		char *csave = NULL;
+		for (char *htok = strtok_r(chbuf, "|", &csave); htok; htok = strtok_r(NULL, "|", &csave)) {
+			while (*htok == ' ') htok++;
+			if (!strchr(htok, ':')) continue;
+			if (woff + strlen(htok) + 4 < new_cap) {
+				nw = snprintf((char *)new_buf + woff, new_cap - woff, "%s\r\n", htok);
+				if (nw > 0) woff += (size_t)nw;
+			}
+		}
+	}
 
 	cur = line_end + 2;
 	while (cur && *cur && !(cur[0] == '\r' && cur[1] == '\n')) {
@@ -626,7 +916,11 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 		    strncasecmp(cur, "X-Real-IP:", 10) != 0 &&
 		    strncasecmp(cur, "X-Forwarded-For:", 16) != 0 &&
 		    strncasecmp(cur, "X-Forwarded-Proto:", 18) != 0 &&
-		    strncasecmp(cur, "X-Forwarded-Host:", 17) != 0) {
+		    strncasecmp(cur, "X-Forwarded-Host:", 17) != 0 &&
+		    strncasecmp(cur, "X-Forwarded-Port:", 17) != 0 &&
+		    strncasecmp(cur, "Forwarded:", 10) != 0 &&
+		    !(rewrite_origin && (strncasecmp(cur, "Origin:", 7) == 0 ||
+		                         strncasecmp(cur, "Referer:", 8) == 0))) {
 			if (woff + lsz + 4 < new_cap) {
 				memcpy(new_buf + woff, cur, lsz);
 				woff += lsz;
@@ -680,8 +974,8 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 	c->b_fd = bfd;
 	c->b_tls = rule->backend_tls;
 	if (c->b_tls) {
-		SSL_CTX *bctx = rule->tls_insecure ? g_client_ctx_insecure : g_client_ctx_verify;
-		c->b_ssl = SSL_new(bctx);
+		SSL_CTX *bctx = ensure_client_ssl_ctx(rule->tls_insecure);
+		c->b_ssl = bctx ? SSL_new(bctx) : NULL;
 		if (!c->b_ssl) {
 			close(bfd);
 			c->b_fd = -1;
@@ -689,7 +983,8 @@ static bool parse_and_route_http(int epfd, proxy_conn_t *c)
 			return true;
 		}
 		SSL_set_fd(c->b_ssl, bfd);
-		const char *sni_host = rule->host_override[0] ? rule->host_override : rule->backend_host;
+		const char *sni_host = (rule->host_override[0] && strcasecmp(rule->host_override, "$backend") != 0)
+			? rule->host_override : rule->backend_host;
 		if (strchr(sni_host, ':') == NULL)
 			SSL_set_tlsext_host_name(c->b_ssl, sni_host);
 	}
@@ -719,6 +1014,20 @@ static void accept_proxy_conn(int epfd, proxy_listener_t *ln)
 		lumen_set_nonblock_cloexec(cfd);
 
 		if (g_metrics.proxy_active >= LUMEN_MAX_CONNS) {
+			close(cfd);
+			continue;
+		}
+
+		int port_rules = 0, silent_denied = 0;
+		for (int i = 0; i < g_rule_count; i++) {
+			const lumen_proxy_rule_t *r = &g_rules[i];
+			if (r->listen_port != ln->port) continue;
+			port_rules++;
+			if (r->acl.mode != LUMEN_ACL_NONE && r->acl_reject_close && !lumen_acl_check(&r->acl, &peer))
+				silent_denied++;
+		}
+		if (port_rules > 0 && silent_denied == port_rules) {
+			g_metrics.acl_drops++;
 			close(cfd);
 			continue;
 		}
@@ -774,19 +1083,40 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 		return true;
 	c->last_active = time(NULL);
 
-	if (events & EPOLLERR) {
-		if (c->state == PX_CONNECT_BACKEND && tag->kind == EV_PROXY_BACKEND) {
-			epoll_ctl(epfd, EPOLL_CTL_DEL, c->b_fd, NULL);
-			close(c->b_fd);
-			c->b_fd = -1;
-			if (c->b_ssl) { SSL_free(c->b_ssl); c->b_ssl = NULL; }
-			queue_simple_http_response(c, 502, "Bad Gateway", "Content-Type: text/plain\r\n",
-				"502 Bad Gateway: backend unreachable\n");
-			proxy_update_epoll(epfd, c);
+	if (c->state == PX_LINGER_DRAIN) {
+		if (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+			proxy_conn_close(epfd, c);
 			return true;
 		}
-		proxy_conn_close(epfd, c);
+		uint8_t sink[4096];
+		for (int i = 0; i < 8; i++) {
+			ssize_t r = recv(c->c_fd, sink, sizeof(sink), 0);
+			if (r == 0) {
+				proxy_conn_close(epfd, c);
+				return true;
+			}
+			if (r < 0) {
+				if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+					break;
+				proxy_conn_close(epfd, c);
+				return true;
+			}
+		}
+		proxy_update_epoll(epfd, c);
 		return true;
+	}
+
+	if (events & EPOLLERR) {
+		if (c->state == PX_CONNECT_BACKEND && tag->kind == EV_PROXY_BACKEND) {
+			close_backend_side(epfd, c);
+			queue_simple_http_response(c, 502, "Bad Gateway", "Content-Type: text/plain\r\n",
+				"502 Bad Gateway: backend unreachable\n");
+		} else if (c->state == PX_STREAMING && tag->kind == EV_PROXY_BACKEND && c->b2c_len > c->b2c_off) {
+			c->b_eof = true;
+		} else {
+			proxy_conn_close(epfd, c);
+			return true;
+		}
 	}
 
 	if (c->state == PX_TLS_ACCEPT) {
@@ -822,15 +1152,15 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 		}
 
 		if (c->state == PX_TLS_ACCEPT && c->c_ssl) {
-			c->c_want_read_for_tls = c->c_want_write_for_tls = false;
+			c->c_rd_want_r = c->c_rd_want_w = false;
 			ERR_clear_error();
 			int r = SSL_accept(c->c_ssl);
 			if (r == 1) {
 				c->state = PX_READ_REQ_HDR;
 			} else {
 				int err = SSL_get_error(c->c_ssl, r);
-				if (err == SSL_ERROR_WANT_READ) c->c_want_read_for_tls = true;
-				else if (err == SSL_ERROR_WANT_WRITE) c->c_want_write_for_tls = true;
+				if (err == SSL_ERROR_WANT_READ) c->c_rd_want_r = true;
+				else if (err == SSL_ERROR_WANT_WRITE) c->c_rd_want_w = true;
 				else {
 					proxy_conn_close(epfd, c);
 					return true;
@@ -844,7 +1174,7 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 			proxy_conn_close(epfd, c);
 			return true;
 		}
-		ssize_t r = io_read_side(c->c_fd, c->c_ssl, &c->c_want_read_for_tls, &c->c_want_write_for_tls,
+		ssize_t r = io_read_side(c->c_fd, c->c_ssl, &c->c_rd_want_r, &c->c_rd_want_w,
 			c->c2b_buf + c->c2b_len, LUMEN_HDR_BUF_SIZE - c->c2b_len, &c->c_eof);
 		if (r < 0 || (c->c_eof && c->c2b_len == 0)) {
 			proxy_conn_close(epfd, c);
@@ -866,10 +1196,7 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 		int err = 0;
 		socklen_t elen = sizeof(err);
 		if (getsockopt(c->b_fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
-			epoll_ctl(epfd, EPOLL_CTL_DEL, c->b_fd, NULL);
-			close(c->b_fd);
-			c->b_fd = -1;
-			if (c->b_ssl) { SSL_free(c->b_ssl); c->b_ssl = NULL; }
+			close_backend_side(epfd, c);
 			queue_simple_http_response(c, 502, "Bad Gateway", "Content-Type: text/plain\r\n",
 				"502 Bad Gateway: backend connection failed\n");
 		} else {
@@ -878,21 +1205,17 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 	}
 
 	if (c->state == PX_TLS_CONNECT_BACKEND) {
-		c->b_want_read_for_tls = c->b_want_write_for_tls = false;
+		c->b_rd_want_r = c->b_rd_want_w = false;
 		ERR_clear_error();
 		int r = SSL_connect(c->b_ssl);
 		if (r == 1) {
 			c->state = PX_STREAMING;
 		} else {
 			int err = SSL_get_error(c->b_ssl, r);
-			if (err == SSL_ERROR_WANT_READ) c->b_want_read_for_tls = true;
-			else if (err == SSL_ERROR_WANT_WRITE) c->b_want_write_for_tls = true;
+			if (err == SSL_ERROR_WANT_READ) c->b_rd_want_r = true;
+			else if (err == SSL_ERROR_WANT_WRITE) c->b_rd_want_w = true;
 			else {
-				epoll_ctl(epfd, EPOLL_CTL_DEL, c->b_fd, NULL);
-				SSL_free(c->b_ssl);
-				c->b_ssl = NULL;
-				close(c->b_fd);
-				c->b_fd = -1;
+				close_backend_side(epfd, c);
 				queue_simple_http_response(c, 502, "Bad Gateway", "Content-Type: text/plain\r\n",
 					"502 Bad Gateway: backend TLS handshake failed (enable Skip TLS Verify for self-signed certs)\n");
 			}
@@ -900,60 +1223,101 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 	}
 
 	if (c->state == PX_FLUSH_DIRECT_RESP) {
-		if (c->b2c_len > c->b2c_off) {
-			ssize_t w = io_write_side(c->c_fd, c->c_ssl, &c->c_want_read_for_tls, &c->c_want_write_for_tls,
+		while (c->b2c_len > c->b2c_off) {
+			ssize_t w = io_write_side(c->c_fd, c->c_ssl, &c->c_wr_want_r, &c->c_wr_want_w,
 				c->b2c_buf + c->b2c_off, c->b2c_len - c->b2c_off);
 			if (w < 0) {
 				proxy_conn_close(epfd, c);
 				return true;
 			}
+			if (w == 0)
+				break;
 			c->b2c_off += (size_t)w;
 			g_metrics.proxy_bytes += (uint64_t)w;
 		}
-		if (c->b2c_off >= c->b2c_len) {
-			proxy_conn_close(epfd, c);
-			return true;
+		if (c->b2c_off >= c->b2c_len && !c->c_wr_want_w && !c->c_wr_want_r) {
+			proxy_start_linger_close(epfd, c);
+			if (c->closing)
+				return true;
 		}
 	}
 
 	if (c->state == PX_STREAMING) {
-		for (int step = 0; step < 8; step++) {
+		for (int step = 0; step < 12; step++) {
 			bool progress = false;
-			if (c->c2b_len > c->c2b_off) {
-				ssize_t w = io_write_side(c->b_fd, c->b_ssl, &c->b_want_read_for_tls, &c->b_want_write_for_tls,
+
+			/* 1. Flush buffered client -> backend data */
+			if (c->c2b_len > c->c2b_off && c->b_fd >= 0) {
+				ssize_t w = io_write_side(c->b_fd, c->b_ssl, &c->b_wr_want_r, &c->b_wr_want_w,
 					c->c2b_buf + c->c2b_off, c->c2b_len - c->c2b_off);
-				if (w < 0) { proxy_conn_close(epfd, c); return true; }
-				if (w > 0) { c->c2b_off += (size_t)w; g_metrics.proxy_bytes += (uint64_t)w; buf_compact(c->c2b_buf, &c->c2b_len, &c->c2b_off); progress = true; }
+				if (w < 0) {
+					c->b_eof = true;
+				} else if (w > 0) {
+					c->c2b_off += (size_t)w;
+					g_metrics.proxy_bytes += (uint64_t)w;
+					buf_compact(c->c2b_buf, &c->c2b_len, &c->c2b_off);
+					progress = true;
+				}
 			}
-			if (!c->c_eof && (c->c2b_len - c->c2b_off) < LUMEN_IO_BUF_SIZE && buf_ensure(&c->c2b_buf, &c->c2b_cap, c->c2b_len + 8192)) {
-				ssize_t r = io_read_side(c->c_fd, c->c_ssl, &c->c_want_read_for_tls, &c->c_want_write_for_tls,
+
+			/* 2. Read client -> c2b_buf (skip while SSL_write on c_ssl has pending retry) */
+			if (!c->c_eof && !c->c_wr_want_w && !c->c_wr_want_r &&
+			    (c->c2b_len - c->c2b_off) < LUMEN_IO_BUF_SIZE &&
+			    buf_ensure(&c->c2b_buf, &c->c2b_cap, c->c2b_len + 8192)) {
+				ssize_t r = io_read_side(c->c_fd, c->c_ssl, &c->c_rd_want_r, &c->c_rd_want_w,
 					c->c2b_buf + c->c2b_len, 8192, &c->c_eof);
-				if (r < 0) { proxy_conn_close(epfd, c); return true; }
-				if (r > 0) { c->c2b_len += (size_t)r; progress = true; }
+				if (r < 0) {
+					proxy_conn_close(epfd, c);
+					return true;
+				}
+				if (r > 0) {
+					c->c2b_len += (size_t)r;
+					progress = true;
+				}
 			}
-			if (!c->b_eof && (c->b2c_len - c->b2c_off) < LUMEN_IO_BUF_SIZE && buf_ensure(&c->b2c_buf, &c->b2c_cap, c->b2c_len + 8192)) {
-				ssize_t r = io_read_side(c->b_fd, c->b_ssl, &c->b_want_read_for_tls, &c->b_want_write_for_tls,
-					c->b2c_buf + c->b2c_len, 8192, &c->b_eof);
-				if (r < 0 && c->b2c_len == c->b2c_off) { proxy_conn_close(epfd, c); return true; }
-				if (r < 0) c->b_eof = true;
-				else if (r > 0) { c->b2c_len += (size_t)r; progress = true; }
-			}
+
+			/* 3. Flush buffered backend -> client data BEFORE reading more into b2c_buf */
 			if (c->b2c_len > c->b2c_off) {
-				ssize_t w = io_write_side(c->c_fd, c->c_ssl, &c->c_want_read_for_tls, &c->c_want_write_for_tls,
+				ssize_t w = io_write_side(c->c_fd, c->c_ssl, &c->c_wr_want_r, &c->c_wr_want_w,
 					c->b2c_buf + c->b2c_off, c->b2c_len - c->b2c_off);
-				if (w < 0) { proxy_conn_close(epfd, c); return true; }
-				if (w > 0) { c->b2c_off += (size_t)w; g_metrics.proxy_bytes += (uint64_t)w; buf_compact(c->b2c_buf, &c->b2c_len, &c->b2c_off); progress = true; }
+				if (w < 0) {
+					proxy_conn_close(epfd, c);
+					return true;
+				}
+				if (w > 0) {
+					c->b2c_off += (size_t)w;
+					g_metrics.proxy_bytes += (uint64_t)w;
+					buf_compact(c->b2c_buf, &c->b2c_len, &c->b2c_off);
+					progress = true;
+				}
 			}
+
+			/* 4. Read backend -> b2c_buf (pause if client write socket is backpressured) */
+			if (!c->b_eof && c->b_fd >= 0 && !c->b_wr_want_w && !c->b_wr_want_r &&
+			    !c->c_wr_want_w &&
+			    (c->b2c_len - c->b2c_off) < LUMEN_IO_BUF_SIZE &&
+			    buf_ensure(&c->b2c_buf, &c->b2c_cap, c->b2c_len + 8192)) {
+				ssize_t r = io_read_side(c->b_fd, c->b_ssl, &c->b_rd_want_r, &c->b_rd_want_w,
+					c->b2c_buf + c->b2c_len, 8192, &c->b_eof);
+				if (r < 0) {
+					c->b_eof = true;
+				} else if (r > 0) {
+					c->b2c_len += (size_t)r;
+					progress = true;
+				}
+			}
+
 			if (!progress)
 				break;
 		}
 
-		if (c->b_eof && c->b2c_len == c->b2c_off) {
-			proxy_conn_close(epfd, c);
-			return true;
-		}
-		if (c->c_eof && c->c2b_len == c->c2b_off && !c->b_tls && c->b_fd >= 0) {
+		if (c->b_eof && c->b2c_len == c->b2c_off && !c->c_wr_want_w && !c->c_wr_want_r) {
+			proxy_start_linger_close(epfd, c);
+			if (c->closing)
+				return true;
+		} else if (c->c_eof && c->c2b_len == c->c2b_off && !c->b_tls && c->b_fd >= 0 && !c->b_shut_wr) {
 			shutdown(c->b_fd, SHUT_WR);
+			c->b_shut_wr = true;
 		}
 	}
 
@@ -963,44 +1327,83 @@ bool lumen_proxy_handle_event(int epfd, lumen_ev_tag_t *tag, uint32_t events)
 
 int lumen_proxy_reload(int epfd, lumen_config_t *cfg)
 {
-	if (!g_fallback_srv_ctx) {
-		g_fallback_srv_ctx = lumen_create_fallback_ssl_ctx();
-		if (g_fallback_srv_ctx)
-			SSL_CTX_set_tlsext_servername_callback(g_fallback_srv_ctx, sni_servername_cb);
-	}
-	if (!g_client_ctx_verify)
-		g_client_ctx_verify = lumen_create_client_ssl_ctx(false);
-	if (!g_client_ctx_insecure)
-		g_client_ctx_insecure = lumen_create_client_ssl_ctx(true);
-
 	if (cfg->acme_http01_dir[0])
 		snprintf(g_acme_dir, sizeof(g_acme_dir), "%s", cfg->acme_http01_dir);
 
 	for (int i = 0; i < g_cert_count; i++) {
-		if (g_certs[i].ctx) {
+		if (g_certs && g_certs[i].ctx) {
 			SSL_CTX_free(g_certs[i].ctx);
 			g_certs[i].ctx = NULL;
 		}
 	}
+	free(g_certs);
+	g_certs = NULL;
 	g_cert_count = 0;
 
-	for (int i = 0; i < cfg->cert_count && g_cert_count < LUMEN_MAX_CERTS; i++) {
-		lumen_cert_entry_t *dst = &g_certs[g_cert_count];
-		*dst = cfg->certs[i];
-		dst->ctx = lumen_create_cert_ssl_ctx(dst->cert_path, dst->key_path,
-			dst->domains, &dst->domain_count, 16);
-		if (dst->ctx) {
-			SSL_CTX_set_tlsext_servername_callback(dst->ctx, sni_servername_cb);
-			lumen_log("INFO", "cert[%s]: loaded %s (%d SANs)", dst->id, dst->cert_path, dst->domain_count);
-			g_cert_count++;
-		} else {
-			lumen_log("WARN", "cert[%s]: skipped invalid/missing cert %s", dst->id, dst->cert_path);
+	int max_c = cfg->cert_count < LUMEN_MAX_CERTS ? cfg->cert_count : LUMEN_MAX_CERTS;
+	if (max_c > 0) {
+		g_certs = calloc((size_t)max_c, sizeof(*g_certs));
+		if (g_certs) {
+			for (int i = 0; i < max_c; i++) {
+				lumen_cert_entry_t *dst = &g_certs[g_cert_count];
+				*dst = cfg->certs[i];
+				dst->ctx = lumen_create_cert_ssl_ctx(dst->cert_path, dst->key_path,
+					dst->domains, &dst->domain_count, LUMEN_MAX_CERT_DOMAINS);
+				if (dst->ctx) {
+					SSL_CTX_set_tlsext_servername_callback(dst->ctx, sni_servername_cb);
+					lumen_log("INFO", "cert[%s]: loaded %s (%d SANs)", dst->id, dst->cert_path, dst->domain_count);
+					g_cert_count++;
+				} else {
+					lumen_log("WARN", "cert[%s]: skipped invalid/missing cert %s", dst->id, dst->cert_path);
+				}
+			}
+			if (g_cert_count == 0) {
+				free(g_certs);
+				g_certs = NULL;
+			}
 		}
 	}
 
-	g_rule_count = cfg->proxy_count;
-	for (int i = 0; i < g_rule_count; i++)
-		g_rules[i] = cfg->proxies[i];
+	free(g_rules);
+	g_rules = NULL;
+	g_rule_count = 0;
+	int max_r = cfg->proxy_count < LUMEN_MAX_PROXY_RULES ? cfg->proxy_count : LUMEN_MAX_PROXY_RULES;
+	if (max_r > 0) {
+		g_rules = calloc((size_t)max_r, sizeof(*g_rules));
+		if (g_rules) {
+			memcpy(g_rules, cfg->proxies, (size_t)max_r * sizeof(*g_rules));
+			g_rule_count = max_r;
+		}
+	}
+
+	bool need_tls_srv = false, need_verify_cli = false, need_insec_cli = false;
+	for (int i = 0; i < g_rule_count; i++) {
+		const lumen_proxy_rule_t *r = &g_rules[i];
+		if (r->tls)
+			need_tls_srv = true;
+		if (r->mode == LUMEN_PROXY_PASS && r->backend_tls) {
+			if (r->tls_insecure) need_insec_cli = true;
+			else need_verify_cli = true;
+		}
+	}
+	if ((!need_tls_srv || g_cert_count > 0) && g_fallback_srv_ctx) {
+		SSL_CTX_free(g_fallback_srv_ctx);
+		g_fallback_srv_ctx = NULL;
+	}
+	if (!need_verify_cli && g_client_ctx_verify) {
+		SSL_CTX_free(g_client_ctx_verify);
+		g_client_ctx_verify = NULL;
+	} else if (need_verify_cli) {
+		(void)ensure_client_ssl_ctx(false);
+	}
+	if (!need_insec_cli && g_client_ctx_insecure) {
+		SSL_CTX_free(g_client_ctx_insecure);
+		g_client_ctx_insecure = NULL;
+	} else if (need_insec_cli) {
+		(void)ensure_client_ssl_ctx(true);
+	}
+
+	lumen_clear_bind_status("proxy");
 
 	proxy_listener_t *ln = g_px_listeners;
 	g_px_listeners = NULL;
@@ -1045,10 +1448,13 @@ int lumen_proxy_reload(int epfd, lumen_config_t *cfg)
 
 	int bound = 0;
 	for (int p = 0; p < pcnt; p++) {
-		int fd = lumen_bind_listener(ports[p].family, ports[p].port, SOCK_STREAM);
+		bool v6_fb = false;
+		int fd = lumen_bind_listener_ex(ports[p].family, ports[p].port, SOCK_STREAM, &v6_fb);
 		if (fd < 0) {
+			const char *emsg = strerror(errno);
+			lumen_record_bind_status("proxy", "tcp", ports[p].port, false, false, emsg);
 			lumen_log("ERR", "proxy: failed to bind %s :%u (%s)",
-				ports[p].tls ? "HTTPS" : "HTTP", ports[p].port, strerror(errno));
+				ports[p].tls ? "HTTPS" : "HTTP", ports[p].port, emsg);
 			continue;
 		}
 		proxy_listener_t *nl = calloc(1, sizeof(*nl));
@@ -1068,9 +1474,16 @@ int lumen_proxy_reload(int epfd, lumen_config_t *cfg)
 			nl->next = g_px_listeners;
 			g_px_listeners = nl;
 			bound++;
-			lumen_log("INFO", "proxy: listening %s :%u (family=%d)",
-				nl->tls ? "HTTPS" : "HTTP", nl->port, (int)nl->family);
+			lumen_record_bind_status("proxy", "tcp", nl->port, true, v6_fb, "");
+			if (v6_fb) {
+				lumen_log("WARN", "proxy: IPv4 :%u occupied by local service; bound public IPv6 [::]:%u (%s) successfully",
+					nl->port, nl->port, nl->tls ? "HTTPS" : "HTTP");
+			} else {
+				lumen_log("INFO", "proxy: listening %s :%u (family=%d)",
+					nl->tls ? "HTTPS" : "HTTP", nl->port, (int)nl->family);
+			}
 		} else {
+			lumen_record_bind_status("proxy", "tcp", nl->port, false, false, "epoll_ctl failed");
 			close(fd);
 			free(nl);
 		}
@@ -1083,9 +1496,14 @@ void lumen_proxy_sweep(int epfd, time_t now, int idle_sec)
 	proxy_conn_t *pc = g_px_conns;
 	while (pc) {
 		proxy_conn_t *nxt = pc->next;
-		int lim = (pc->state == PX_STREAMING) ? idle_sec : 20;
-		if (now - pc->last_active > lim)
-			proxy_conn_close(epfd, pc);
+		if (pc->state == PX_LINGER_DRAIN) {
+			if (now - pc->linger_since >= 2)
+				proxy_conn_close(epfd, pc);
+		} else {
+			int lim = (pc->state == PX_STREAMING) ? idle_sec : 25;
+			if (now - pc->last_active > lim)
+				proxy_conn_close(epfd, pc);
+		}
 		pc = nxt;
 	}
 }

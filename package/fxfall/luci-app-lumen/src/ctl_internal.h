@@ -8,6 +8,8 @@
 #include "lumend.h"
 #include <uci.h>
 
+void lumen_normalize_domain(const char *raw, char *out, size_t out_sz);
+
 void lumen_split_fqdn(struct uci_package *pkg, const char *fqdn_in,
                       char *rr_out, size_t rr_sz, char *root_out, size_t root_sz);
 
@@ -22,6 +24,6 @@ int lumen_cmd_status(void);
 int lumen_cmd_save_manual_cert(const char *id, const char *cert_tmp, const char *key_tmp);
 int lumen_cmd_ddns_sync(const char *only_id, bool force);
 int lumen_cmd_acme_issue(const char *cert_id, bool force);
-int lumen_cmd_acme_renew_all(void);
+int lumen_cmd_acme_renew_all(bool is_cron);
 
 #endif /* LUMEN_CTL_INTERNAL_H */
