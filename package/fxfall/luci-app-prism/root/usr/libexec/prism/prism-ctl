@@ -146,6 +146,25 @@ short_sleep() {
 	sleep 0.2 2>/dev/null || sleep 1
 }
 
+# Bounded policy-rule cleanup: avoids infinite spin if `ip rule del` keeps
+# returning 0 (e.g. non-deletable/occupied rule, wrapper quirk, or race).
+del_ip_rules_by_pref() {
+	local fam="$1" pref="$2" n=0
+	[ -n "$pref" ] || return 0
+	while [ "$n" -lt 64 ]; do
+		if [ "$fam" = "6" ]; then
+			ip -6 rule del pref "$pref" 2>/dev/null || break
+		else
+			ip rule del pref "$pref" 2>/dev/null || break
+		fi
+		n=$((n + 1))
+	done
+	if [ "$n" -ge 64 ]; then
+		log_msg "warn: ip${fam:+ -$fam} rule del pref $pref hit retry cap (64)"
+	fi
+	return 0
+}
+
 # Global DAG lock order invariant: prism.lock (FD 8) -> fw4.lock (FD 7).
 # Never acquire prism.lock while holding fw4.lock.
 with_lock() {
@@ -839,9 +858,73 @@ append_yaml_direct_policy_item() {
 
 append_custom_rule_item() {
 	local v
-	v="$(printf '%s' "${1:-}" | tr -d '\r\n')"
+	v="$({ printf '%s' "${1:-}" | tr -d '\r\n'; printf '\n'; } | awk '
+		{
+			s = $0
+			sub(/^[ \t]+/, "", s)
+			sub(/[ \t]+$/, "", s)
+			if (s == "" || s == "-")
+				exit 0
+			if (s ~ /^-[ \t]+/) {
+				sub(/^-[ \t]+/, "", s)
+				if (s == "")
+					exit 0
+			}
+			n = length(s)
+			sq = "\047"
+			if (n >= 2) {
+				first = substr(s, 1, 1)
+				last = substr(s, n, 1)
+				if (first == sq && last == sq) {
+					ok = 1
+					for (i = 2; i <= n - 1; i++) {
+						if (substr(s, i, 1) == sq) {
+							if (i + 1 <= n - 1 && substr(s, i + 1, 1) == sq)
+								i++
+							else {
+								ok = 0
+								break
+							}
+						}
+					}
+					if (ok) {
+						print s
+						exit 0
+					}
+				}
+				if (first == "\"" && last == "\"") {
+					esc = 0
+					ok = 1
+					for (i = 2; i <= n - 1; i++) {
+						c = substr(s, i, 1)
+						if (esc)
+							esc = 0
+						else if (c == "\\")
+							esc = 1
+						else if (c == "\"") {
+							ok = 0
+							break
+						}
+					}
+					if (ok && !esc) {
+						print s
+						exit 0
+					}
+				}
+			}
+			out = ""
+			for (i = 1; i <= n; i++) {
+				c = substr(s, i, 1)
+				if (c == "\\" || c == "\"")
+					out = out "\\" c
+				else
+					out = out c
+			}
+			print "\"" out "\""
+		}
+	')"
 	[ -n "$v" ] || return 0
-	printf '  - %s\n' "$v" >> "$YAML_CRULES_FILE"
+	printf '%s\n' "$v" >> "$YAML_CRULES_FILE"
 }
 
 write_runtime_yaml_to() {
@@ -1030,44 +1113,228 @@ EOF
 	if [ "$ACL_EFF_WAN_MODE" = "blacklist" ]; then
 		local wcidr
 		for wcidr in $ACL_WAN_V4_YAML; do
-			printf '  - IP-CIDR,%s,DIRECT\n' "$wcidr" >> "$crules_file"
+			printf '"IP-CIDR,%s,DIRECT"\n' "$wcidr" >> "$crules_file"
 		done
 		for wcidr in $ACL_WAN_V6_YAML; do
-			printf '  - IP-CIDR6,%s,DIRECT\n' "$wcidr" >> "$crules_file"
+			printf '"IP-CIDR6,%s,DIRECT"\n' "$wcidr" >> "$crules_file"
 		done
 	elif [ "$ACL_EFF_WAN_MODE" = "whitelist" ]; then
-		local primary_grp wcidr
+		local primary_grp esc_primary_grp wcidr
 		primary_grp="$(tr -d '\r' < "$src_profile" 2>/dev/null | awk '
 			/^proxy-groups[[:space:]]*:/ { in_pg=1; next }
-			in_pg && /^[A-Za-z0-9_-]+[[:space:]]*:/ { in_pg=0 }
+			in_pg && /^[A-Za-z0-9_][A-Za-z0-9_-]*[[:space:]]*:/ { in_pg=0 }
 			in_pg && /^[[:space:]]*-[[:space:]]*name[[:space:]]*:/ {
 				s=$0; sub(/^[[:space:]]*-[[:space:]]*name[[:space:]]*:[[:space:]]*/, "", s)
-				sub(/[[:space:]]+#.*$/, "", s); sub(/[[:space:]]*$/, "", s)
-				gsub(/^["'\''"]|["'\''"]$/, "", s)
+				if (substr(s, 1, 1) == "\"") {
+					s = substr(s, 2)
+					out = ""; esc = 0
+					for (i = 1; i <= length(s); i++) {
+						c = substr(s, i, 1)
+						if (esc) { out = out c; esc = 0 }
+						else if (c == "\\") { esc = 1 }
+						else if (c == "\"") { break }
+						else { out = out c }
+					}
+					s = out
+				} else if (substr(s, 1, 1) == "\047") {
+					s = substr(s, 2)
+					out = ""
+					for (i = 1; i <= length(s); i++) {
+						c = substr(s, i, 1)
+						if (c == "\047") {
+							if (i < length(s) && substr(s, i + 1, 1) == "\047") { out = out "\047"; i++ }
+							else { break }
+						} else { out = out c }
+					}
+					s = out
+				} else {
+					sub(/[[:space:]]+#.*$/, "", s)
+					sub(/[[:space:]]*$/, "", s)
+				}
 				if (s != "") { print s; exit }
 			}
 		')"
 		[ -n "$primary_grp" ] || primary_grp="PROXY"
+		esc_primary_grp="$(escape_yaml_dq "$primary_grp")"
 		for wcidr in $ACL_WAN_V4_YAML; do
-			printf '  - IP-CIDR,%s,%s\n' "$wcidr" "$primary_grp" >> "$crules_file"
+			printf '"IP-CIDR,%s,%s"\n' "$wcidr" "$esc_primary_grp" >> "$crules_file"
 		done
 		for wcidr in $ACL_WAN_V6_YAML; do
-			printf '  - IP-CIDR6,%s,%s\n' "$wcidr" "$primary_grp" >> "$crules_file"
+			printf '"IP-CIDR6,%s,%s"\n' "$wcidr" "$esc_primary_grp" >> "$crules_file"
 		done
-		printf '  - IP-CIDR,0.0.0.0/0,DIRECT,no-resolve\n' >> "$crules_file"
-		[ "$CFG_IPV6" = "1" ] && printf '  - IP-CIDR6,::/0,DIRECT,no-resolve\n' >> "$crules_file"
+		printf '"IP-CIDR,0.0.0.0/0,DIRECT,no-resolve"\n' >> "$crules_file"
+		[ "$CFG_IPV6" = "1" ] && printf '"IP-CIDR6,::/0,DIRECT,no-resolve"\n' >> "$crules_file"
 	fi
 
 	tr -d '\r' < "$src_profile" | awk -v crules_file="$crules_file" '
+		function emit_block_rules(indent,    i) {
+			for (i = 1; i <= cr_cnt; i++)
+				print indent "- " cr[i]
+		}
+		function join_flow_rules(    i, s) {
+			s = ""
+			for (i = 1; i <= cr_cnt; i++)
+				s = (i == 1 ? cr[i] : s ", " cr[i])
+			return s
+		}
+		function flush_rules_buf(    i) {
+			for (i = 1; i <= rules_buf_cnt; i++)
+				print rules_buf[i]
+			rules_buf_cnt = 0
+		}
+		function find_flow_close(str, open_pos,    n, i, c, depth, in_sq, in_dq, esc, prev) {
+			n = length(str)
+			depth = 0
+			in_sq = 0
+			in_dq = 0
+			esc = 0
+			for (i = open_pos; i <= n; i++) {
+				c = substr(str, i, 1)
+				if (in_sq) {
+					if (c == "\047") {
+						if (i < n && substr(str, i + 1, 1) == "\047")
+							i++
+						else
+							in_sq = 0
+					}
+					continue
+				}
+				if (in_dq) {
+					if (esc)
+						esc = 0
+					else if (c == "\\")
+						esc = 1
+					else if (c == "\"")
+						in_dq = 0
+					continue
+				}
+				if (c == "\047") {
+					in_sq = 1
+				} else if (c == "\"") {
+					in_dq = 1
+				} else if (c == "#") {
+					prev = (i > 1 ? substr(str, i - 1, 1) : " ")
+					if (prev == " " || prev == "\t")
+						break
+				} else if (c == "[") {
+					depth++
+				} else if (c == "]") {
+					depth--
+					if (depth == 0)
+						return i
+				}
+			}
+			return 0
+		}
+		function handle_flow_open_line(line, open_pos, from_header,    close_pos, inside, before, after, hdr_prefix) {
+			close_pos = find_flow_close(line, open_pos)
+			if (close_pos > 0) {
+				inside = substr(line, open_pos + 1, close_pos - open_pos - 1)
+				if (inside ~ /^[ \t]*$/) {
+					if (from_header) {
+						hdr_prefix = substr(line, 1, open_pos - 1)
+						sub(/[ \t]+$/, "", hdr_prefix)
+						print hdr_prefix
+					} else {
+						print rules_hdr
+						flush_rules_buf()
+					}
+					emit_block_rules("  ")
+					print "  - \"MATCH,DIRECT\""
+				} else {
+					if (!from_header) {
+						print rules_hdr
+						flush_rules_buf()
+					}
+					before = substr(line, 1, open_pos)
+					after = substr(line, open_pos + 1)
+					sub(/^[ \t]+/, "", after)
+					print before join_flow_rules() ", " after
+				}
+				rules_state = 0
+				return
+			}
+			if (!from_header) {
+				print rules_hdr
+				flush_rules_buf()
+			}
+			after = substr(line, open_pos + 1)
+			if (after ~ /^[ \t]*(#.*)?$/) {
+				print line
+				rules_state = 2
+			} else {
+				before = substr(line, 1, open_pos)
+				sub(/^[ \t]+/, "", after)
+				print before join_flow_rules() ", " after
+				rules_state = 0
+			}
+		}
 		BEGIN {
 			skip = 0
 			injected_rules = 0
+			rules_state = 0
+			rules_buf_cnt = 0
+			rules_hdr = "rules:"
+			cr_cnt = 0
+			while ((getline line < crules_file) > 0) {
+				if (line != "")
+					cr[++cr_cnt] = line
+			}
+			close(crules_file)
+		}
+		rules_state == 1 {
+			if ($0 ~ /^[ \t]*(#.*)?$/) {
+				rules_buf[++rules_buf_cnt] = $0
+				next
+			}
+			if ($0 ~ /^ *-([ \t]|$)/) {
+				indent = $0
+				sub(/-.*$/, "", indent)
+				print rules_hdr
+				flush_rules_buf()
+				emit_block_rules(indent)
+				print $0
+				rules_state = 0
+				next
+			}
+			if ($0 ~ /^ *\[/) {
+				open_pos = index($0, "[")
+				handle_flow_open_line($0, open_pos, 0)
+				next
+			}
+			print rules_hdr
+			flush_rules_buf()
+			emit_block_rules("  ")
+			print "  - \"MATCH,DIRECT\""
+			rules_state = 0
+		}
+		rules_state == 2 {
+			if ($0 ~ /^[ \t]*(#.*)?$/) {
+				print $0
+				next
+			}
+			if ($0 ~ /^[ \t]*\]/) {
+				for (i = 1; i <= cr_cnt; i++)
+					print "  " cr[i] ","
+				print "  \"MATCH,DIRECT\""
+				print $0
+				rules_state = 0
+				next
+			}
+			indent = "  "
+			if (match($0, /^ +/))
+				indent = substr($0, 1, RLENGTH)
+			for (i = 1; i <= cr_cnt; i++)
+				print indent cr[i] ","
+			print $0
+			rules_state = 0
+			next
 		}
 		/^[[:space:]]*#/ {
 			if (!skip) print $0
 			next
 		}
-		/^[A-Za-z0-9_-]+[[:space:]]*:/ {
+		/^[A-Za-z0-9_][A-Za-z0-9_-]*[[:space:]]*:/ {
 			key = $0
 			sub(/[[:space:]]*:.*/, "", key)
 			if (key == "port" || key == "socks-port" || key == "redir-port" ||
@@ -1084,38 +1351,54 @@ EOF
 			}
 			skip = 0
 			if (key == "rules" && !injected_rules) {
-				has_cr = 0
-				while ((getline line < crules_file) > 0) {
-					if (!has_cr) {
-						print "rules:"
-						has_cr = 1
-					}
-					print line
-				}
-				close(crules_file)
-				if (!has_cr) {
-					print $0
-				} else if ($0 ~ /^rules[[:space:]]*:[[:space:]]*\[[[:space:]]*\]/) {
-					print "  - MATCH,DIRECT"
-				}
 				injected_rules = 1
+				if (cr_cnt == 0) {
+					print $0
+					next
+				}
+				colon_pos = index($0, ":")
+				rhs = substr($0, colon_pos + 1)
+				sub(/^[ \t]+/, "", rhs)
+				val = rhs
+				while (val ~ /^(&[^ \t]+|![^ \t]*)[ \t]*/) {
+					sub(/^(&[^ \t]+|![^ \t]*)[ \t]*/, "", val)
+				}
+				if (val == "" || val ~ /^#/) {
+					rules_hdr = $0
+					rules_buf_cnt = 0
+					rules_state = 1
+					next
+				}
+				if (val ~ /^(null|Null|NULL|~)([ \t]*(#.*)?)?$/) {
+					print "rules:"
+					emit_block_rules("  ")
+					print "  - \"MATCH,DIRECT\""
+					next
+				}
+				if (substr(val, 1, 1) == "[") {
+					open_pos = colon_pos + index(substr($0, colon_pos + 1), "[")
+					handle_flow_open_line($0, open_pos, 1)
+					next
+				}
+				print $0
 				next
 			}
 		}
 		!skip { print $0 }
 		END {
-			if (!injected_rules) {
-				has_cr = 0
-				while ((getline line < crules_file) > 0) {
-					if (!has_cr) {
-						print "rules:"
-						has_cr = 1
-					}
-					print line
-				}
-				close(crules_file)
-				if (has_cr)
-					print "  - MATCH,DIRECT"
+			if (rules_state == 1) {
+				print rules_hdr
+				flush_rules_buf()
+				emit_block_rules("  ")
+				print "  - \"MATCH,DIRECT\""
+			} else if (rules_state == 2) {
+				for (i = 1; i <= cr_cnt; i++)
+					print "  " cr[i] ","
+				print "  \"MATCH,DIRECT\""
+			} else if (!injected_rules && cr_cnt > 0) {
+				print "rules:"
+				emit_block_rules("  ")
+				print "  - \"MATCH,DIRECT\""
 			}
 		}
 	' >> "$out"
@@ -1235,21 +1518,33 @@ write_fw4_include_files() {
 	local tmp_out="${RUNTIME_DIR}/fw4-output.nft.tmp.$$"
 	{
 		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
-		[ "$eff_mode" = "hybrid" ] && printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
-	} > "$tmp_in" && mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft"
+		if [ "$eff_mode" = "hybrid" ]; then
+			printf 'meta mark %s accept comment "prism_tun_accept"\n' "$TPROXY_FWMARK_HEX"
+		fi
+	} > "$tmp_in" && mv -f "$tmp_in" "${RUNTIME_DIR}/fw4-input.nft" || {
+		rm -f "$tmp_in"
+		return 1
+	}
 	{
 		printf 'iifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'oifname "%s" tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'iifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
 		printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV"
-	} > "$tmp_fwd" && mv -f "$tmp_fwd" "${RUNTIME_DIR}/fw4-forward.nft"
+	} > "$tmp_fwd" && mv -f "$tmp_fwd" "${RUNTIME_DIR}/fw4-forward.nft" || {
+		rm -f "$tmp_fwd"
+		return 1
+	}
 	printf 'oifname "%s" accept comment "prism_tun_accept"\n' "$CFG_TUN_DEV" > "$tmp_out" && \
-		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft"
+		mv -f "$tmp_out" "${RUNTIME_DIR}/fw4-output.nft" || {
+		rm -f "$tmp_out"
+		return 1
+	}
 	return 0
 }
 
 remove_fw4_include_files() {
-	rm -f "${RUNTIME_DIR}/fw4-input.nft" "${RUNTIME_DIR}/fw4-forward.nft" "${RUNTIME_DIR}/fw4-output.nft"
+	rm -f "${RUNTIME_DIR}/fw4-input.nft" "${RUNTIME_DIR}/fw4-forward.nft" "${RUNTIME_DIR}/fw4-output.nft" \
+		"${RUNTIME_DIR}"/fw4-*.nft.tmp.*
 	return 0
 }
 
@@ -1413,6 +1708,30 @@ teardown_fw4_rules() {
 	return 0
 }
 
+emit_nft_cidr_elements() {
+	awk -v width="$1" '
+		{
+			gsub(/\r/, "")
+			sub(/#.*/, "")
+		}
+		/^[ \t]*$/ { next }
+		{
+			if (n == 0)
+				printf "\t\telements = {\n\t\t\t"
+			else if (n % width == 0)
+				printf ",\n\t\t\t"
+			else
+				printf ", "
+			printf "%s", $1
+			n++
+		}
+		END {
+			if (n > 0)
+				printf "\n\t\t}\n"
+		}
+	' "$2"
+}
+
 emit_prism_nft_file() {
 	local eff_mode="$1" out_file="$2"
 	{
@@ -1449,15 +1768,15 @@ emit_prism_nft_file() {
 		fi
 
 		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv4.txt" ]; then
-			printf '\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
-			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 10 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv4.txt"
-			printf '\n\t\t}\n\t}\n'
+			printf '\tset cn_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n'
+			emit_nft_cidr_elements 10 "$CFG_STORAGE/cn_ipv4.txt"
+			printf '\t}\n'
 		fi
 
 		if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_IPV6" = "1" ] && [ "$CFG_MODE" != "global" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ]; then
-			printf '\tset cn_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = {\n'
-			awk '!/^[ \t]*(#|$)/ { gsub(/\r/, ""); printf "%s%s", n++ ? ", " : "\t\t\t", $1; if (n % 8 == 0) printf "\n\t\t\t" }' "$CFG_STORAGE/cn_ipv6.txt"
-			printf '\n\t\t}\n\t}\n'
+			printf '\tset cn_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n'
+			emit_nft_cidr_elements 8 "$CFG_STORAGE/cn_ipv6.txt"
+			printf '\t}\n'
 		fi
 
 		if [ "$ACL_EFF_LAN_MODE" = "whitelist" ]; then
@@ -1723,11 +2042,11 @@ build_and_apply_firewall() {
 		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
 	fi
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
-	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$RT_PREF"
 	ip rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
 	ip route replace default dev "$CFG_TUN_DEV" table "$RT_TABLE"
 
-	while ip -6 rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "6" "$RT_PREF"
 	if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
 		ip -6 route replace "$CFG_FAKE6" dev "$CFG_TUN_DEV" 2>/dev/null || true
 		ip -6 rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
@@ -1736,8 +2055,8 @@ build_and_apply_firewall() {
 		ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
 	fi
 
-	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
-	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$TPROXY_RT_PREF"
+	del_ip_rules_by_pref "6" "$TPROXY_RT_PREF"
 	if [ "$eff_mode" = "hybrid" ]; then
 		ip rule add fwmark "${TPROXY_FWMARK_HEX}/${FWMARK_MASK}" lookup "$TPROXY_RT_TABLE" pref "$TPROXY_RT_PREF"
 		ip route replace local 0.0.0.0/0 dev lo table "$TPROXY_RT_TABLE"
@@ -1820,6 +2139,7 @@ build_and_apply_firewall() {
 
 teardown_dataplane() {
 	load_uci_cfg
+	npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	with_fw4_lock teardown_fw4_rules || remove_fw4_include_files
 	nft delete table inet prism 2>/dev/null || true
 
@@ -1834,20 +2154,19 @@ teardown_dataplane() {
 	fi
 
 	ip route del "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
-	while ip rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$RT_PREF"
 	ip route flush table "$RT_TABLE" 2>/dev/null || true
-	while ip rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "" "$TPROXY_RT_PREF"
 	ip route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
 	if [ -n "$CFG_FAKE6" ]; then
 		ip -6 route del "$CFG_FAKE6" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	fi
-	while ip -6 rule del pref "$RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "6" "$RT_PREF"
 	ip -6 route flush table "$RT_TABLE" 2>/dev/null || true
-	while ip -6 rule del pref "$TPROXY_RT_PREF" 2>/dev/null; do :; done
+	del_ip_rules_by_pref "6" "$TPROXY_RT_PREF"
 	ip -6 route flush table "$TPROXY_RT_TABLE" 2>/dev/null || true
 
-	npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	sync_sub_cron disable
 	return 0
 }

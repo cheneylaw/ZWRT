@@ -339,12 +339,32 @@ migrate_legacy_pon_mac() {
 	[ "$changed" -eq 1 ]
 }
 
+normalize_pon_mode_name() {
+	case "$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')" in
+		0|epon|epon-1g|1gepon) printf 'epon' ;;
+		1|10gepon|10gepon_asym|10gepon-asym|epon-10g|xepon) printf '10gepon_asym' ;;
+		4|10gepon_sym|10gepon-sym) printf '10gepon_sym' ;;
+		6|gpon) printf 'gpon' ;;
+		8|xgspon|xgs-pon) printf 'xgspon' ;;
+		7|xgpon|xg-pon|*) printf 'xgpon' ;;
+	esac
+}
+
+driver_current_pon_mode() {
+	local raw=""
+	[ -x /usr/sbin/zte-ponctl ] || return 0
+	raw="$(/usr/sbin/zte-ponctl status --json 2>/dev/null | sed -n 's/.*"driver":{[^}]*"mode":"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+	[ -n "$raw" ] && normalize_pon_mode_name "$raw"
+}
+
 apply_pon() {
 	local action="$1" force_reinit="$2" enabled auto_cal pon_dev=""
 	local old_mac="" new_mac="" net_migrated=0
+	local want_mode="" drv_mode="" mode_switch=0
 
 	has_pon_hardware || return 0
 	acquire_mgr_lock
+	sync 2>/dev/null || true
 
 	# Warm up factory cache without mutating blank UCI fields in /etc/config/pon
 	if [ ! -s "$FACTORY_CACHE" ] && [ -x /usr/sbin/zte-ponctl ]; then
@@ -373,7 +393,14 @@ apply_pon() {
 	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
 		old_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
 	fi
-	[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+
+	want_mode="$(normalize_pon_mode_name "$(uci -q get pon.main.mode || echo xgpon)")"
+	drv_mode="$(driver_current_pon_mode || true)"
+	if [ "$force_reinit" = "1" ] || { [ -n "$drv_mode" ] && [ "$drv_mode" != "$want_mode" ]; }; then
+		mode_switch=1
+		[ -x /etc/init.d/zte-pond ] && /etc/init.d/zte-pond stop 2>/dev/null || true
+		[ -n "$pon_dev" ] && ip link set dev "$pon_dev" down 2>/dev/null || true
+	fi
 
 	if [ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ]; then
 		if [ ! -s "$CALIB_STATE" ]; then
@@ -382,7 +409,7 @@ apply_pon() {
 			local cur_mode want_epon=0 cal_src=""
 			cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
 			case "$cur_mode" in
-				epon|epon-1g|10gepon|10gepon_asym|10gepon_sym|xepon|0|1|4)
+				epon|epon-1g|1gepon|10gepon|10gepon_asym|10gepon-asym|10gepon_sym|10gepon-sym|epon-10g|xepon|0|1|4)
 					want_epon=1 ;;
 			esac
 			cal_src="$(sed -n 's/^calib_source=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
@@ -399,6 +426,8 @@ apply_pon() {
 		/usr/sbin/zte-ponctl apply
 	fi
 
+	[ -n "$pon_dev" ] && ip link set dev "$pon_dev" up 2>/dev/null || true
+
 	if [ -n "$pon_dev" ] && [ -r "/sys/class/net/$pon_dev/address" ]; then
 		new_mac="$(cat "/sys/class/net/$pon_dev/address" 2>/dev/null || true)"
 	fi
@@ -408,8 +437,10 @@ apply_pon() {
 	fi
 
 	if [ -x /etc/init.d/zte-pond ]; then
-		if pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
-			/etc/init.d/zte-pond reload >/dev/null 2>&1 || true
+		if [ "$mode_switch" = "0" ] && pgrep -f '/usr/sbin/zte-pond' >/dev/null 2>&1; then
+			# Calibration and zte-ponctl apply already ran above; only signal HUP
+			# so zte-pond reloads runtime config without re-running apply/calibrate.
+			killall -HUP zte-pond 2>/dev/null || /etc/init.d/zte-pond reload >/dev/null 2>&1 || true
 		else
 			/etc/init.d/zte-pond start >/dev/null 2>&1 || true
 		fi
@@ -2871,6 +2902,9 @@ case "$cmd" in
 	gemport|datapath)
 		exec /usr/sbin/zte-ponctl datapath
 		;;
+	mib|mib-dump)
+		exec /usr/sbin/zte-ponctl mib-dump
+		;;
 	l2br)
 		exec /usr/sbin/zte-ponctl l2br
 		;;
@@ -2893,7 +2927,7 @@ case "$cmd" in
 		cmd_unbind_bridge "$@"
 		;;
 	*)
-		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|status}" >&2
+		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|bind-context|bind-wan|bind-iptv|bind-bridge|unbind-bridge|factory|ddm|datapath|mib|status}" >&2
 		exit 1
 		;;
 esac

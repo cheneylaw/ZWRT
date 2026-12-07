@@ -127,8 +127,11 @@
 		compatible = "zte,zx279132-pon", "zte,zx279133-pon",
 			     "zte,zx279133-sg351-pon";
 		interrupts = <GIC_SPI 7 IRQ_TYPE_LEVEL_HIGH>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&pon_ben_pins>;
+		/*
+		 * Omit pinctrl-0 = <&pon_ben_pins> while pinctrl@10e20000 is
+		 * disabled in zx279132.dtsi, otherwise npu-pon permanently
+		 * returns -EPROBE_DEFER under CONFIG_MODULES=y.
+		 */
 		status = "okay";
 		/* Board-specific txp-gpios / opsd-gpios belong in each board .dts. */
 	};
