@@ -69,6 +69,16 @@ struct zte_npu_qos_op_req {
 };
 
 #define ZTE_NPU_CTL_IOC_QOS_OP		_IOW(ZTE_NPU_CTL_IOC_MAGIC, 0x05, struct zte_npu_qos_op_req)
+
+struct zte_npu_sqm_cmd_req {
+	uint32_t version;
+	uint32_t flags;
+	uint32_t len;
+	uint32_t reserved;
+	uint64_t buf_ptr;
+};
+
+#define ZTE_NPU_CTL_IOC_SQM_CMD		_IOW(ZTE_NPU_CTL_IOC_MAGIC, 0x08, struct zte_npu_sqm_cmd_req)
 #endif
 
 #ifdef ZTE_CORE_MULTICALL
@@ -903,6 +913,53 @@ void zte_autorate_test_idle_step(int ctl_fd, const char *wan_if, const char *lan
 }
 #endif
 
+static void sync_plcr_caps(int ctl_fd, uint32_t ds_mode,
+			   uint32_t ds_bt_pct, uint32_t ds_bulk_pct,
+			   uint32_t applied_down,
+			   uint32_t *last_plcr_down,
+			   uint64_t *last_plcr_ns,
+			   uint64_t now_ns)
+{
+	if (ctl_fd < 0 || applied_down == 0U ||
+	    (ds_mode != 1U && ds_mode != 3U))
+		return;
+	if (*last_plcr_down > 0U) {
+		uint32_t diff = (applied_down > *last_plcr_down) ?
+				(applied_down - *last_plcr_down) :
+				(*last_plcr_down - applied_down);
+		if ((uint64_t)diff * 100ULL < (uint64_t)(*last_plcr_down) * 15ULL)
+			return;
+		if (*last_plcr_ns > 0ULL &&
+		    now_ns >= *last_plcr_ns &&
+		    (now_ns - *last_plcr_ns) < 15000000000ULL)
+			return;
+	}
+
+	uint32_t bt_kbps = (uint32_t)(((uint64_t)applied_down * ds_bt_pct) / 100ULL);
+	uint32_t bulk_kbps = (uint32_t)(((uint64_t)applied_down * ds_bulk_pct) / 100ULL);
+	if (bt_kbps < 64U)
+		bt_kbps = 64U;
+	if (bulk_kbps < 64U)
+		bulk_kbps = 64U;
+
+	char cmd[128];
+	int n = snprintf(cmd, sizeof(cmd),
+			 "config ds_bt_rate_kbps=%u ds_bulk_rate_kbps=%u\n",
+			 bt_kbps, bulk_kbps);
+	if (n <= 0 || (size_t)n >= sizeof(cmd))
+		return;
+
+	struct zte_npu_sqm_cmd_req req;
+	memset(&req, 0, sizeof(req));
+	req.version = ZTE_NPU_CTL_VERSION;
+	req.len = (uint32_t)n;
+	req.buf_ptr = (uint64_t)(uintptr_t)cmd;
+	if (ioctl(ctl_fd, ZTE_NPU_CTL_IOC_SQM_CMD, &req) == 0) {
+		*last_plcr_down = applied_down;
+		*last_plcr_ns = now_ns;
+	}
+}
+
 #ifdef ZTE_CORE_MULTICALL
 int sqm_npu_autorate_main(int argc, char **argv)
 #else
@@ -939,7 +996,17 @@ int main(int argc, char **argv)
 	uint32_t dec_ms = argc > 7 ? (uint32_t)strtoul(argv[7], NULL, 10) : 12U;
 	uint32_t min_pct = argc > 8 ? (uint32_t)strtoul(argv[8], NULL, 10) : 35U;
 	uint32_t max_pct = argc > 9 ? (uint32_t)strtoul(argv[9], NULL, 10) : 105U;
-	/* argv[10..12] retained as unused positional slots for CLI compatibility */
+	uint32_t ds_mode = argc > 10 ? (uint32_t)strtoul(argv[10], NULL, 10) : 0U;
+	uint32_t ds_bt_pct = argc > 11 ? (uint32_t)strtoul(argv[11], NULL, 10) : 65U;
+	uint32_t ds_bulk_pct = argc > 12 ? (uint32_t)strtoul(argv[12], NULL, 10) : 85U;
+	if (ds_bt_pct < 10U)
+		ds_bt_pct = 10U;
+	if (ds_bt_pct > 95U)
+		ds_bt_pct = 95U;
+	if (ds_bulk_pct < 20U)
+		ds_bulk_pct = 20U;
+	if (ds_bulk_pct > 98U)
+		ds_bulk_pct = 98U;
 	uint32_t q0_pct = argc > 13 ? (uint32_t)strtoul(argv[13], NULL, 10) : 0U;
 	if (q0_pct > 100U)
 		q0_pct = 100U;
@@ -989,6 +1056,8 @@ int main(int argc, char **argv)
 	uint32_t max_down = (uint32_t)(((uint64_t)base_down * (uint64_t)max_pct) / 100ULL);
 	uint32_t cur_up = base_up, cur_down = base_down;
 	uint32_t applied_up = base_up, applied_down = base_down;
+	uint32_t last_plcr_down = base_down;
+	uint64_t last_plcr_ns = 0ULL;
 	uint32_t refl_base_rtt_us[MAX_REFLECTORS] = { 0 };
 	uint32_t consec_timeouts = 0;
 	uint64_t last_idle_probe_ns = 0;
@@ -1056,6 +1125,9 @@ int main(int argc, char **argv)
 						   q0_pct,
 						   &cur_up, &cur_down,
 						   &applied_up, &applied_down);
+			sync_plcr_caps(ctl_fd, ds_mode, ds_bt_pct, ds_bulk_pct,
+				       applied_down, &last_plcr_down,
+				       &last_plcr_ns, now_ns);
 
 			/*
 			 * Periodically anchor per-reflector unloaded baseline RTT
@@ -1227,6 +1299,9 @@ int main(int argc, char **argv)
 			}
 		}
 
+		sync_plcr_caps(ctl_fd, ds_mode, ds_bt_pct, ds_bulk_pct,
+			       applied_down, &last_plcr_down,
+			       &last_plcr_ns, now_ns);
 		write_state_file(zone, load_pct, ul_load_pct, dl_load_pct,
 				 ach_kbps, applied_up, applied_down,
 				 rtt_us, cur_base, delta_us,

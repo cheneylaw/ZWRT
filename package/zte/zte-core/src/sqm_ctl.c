@@ -1871,15 +1871,27 @@ static bool sqm_is_queue_split_active(void)
 	return active;
 }
 
-static bool sqm_oaf_db_present(void)
+static uint32_t parse_ds_bt_mode_str(const char *s)
 {
-	char rel[384];
-	struct stat st;
-
-	if (stat(zc_rel_path(ZTE_OAF_DB_DEFAULT_PATH, rel, sizeof(rel)), &st) != 0)
-		return false;
-	return st.st_size >= 28;
+	if (!s || !*s)
+		return 3U; /* auto */
+	if (strcasecmp(s, "off") == 0 || strcmp(s, "0") == 0)
+		return 0U;
+	if (strcasecmp(s, "police") == 0 || strcmp(s, "1") == 0)
+		return 1U;
+	if (strcasecmp(s, "software") == 0 || strcmp(s, "2") == 0)
+		return 2U;
+	return 3U; /* auto */
 }
+
+static bool sqm_uci_profile_is_balanced(const struct zc_uci_sec *wan)
+{
+	const char *p = wan ? zc_uci_get(wan, "profile", "smart") : "smart";
+	return p && strcasecmp(p, "balanced") == 0;
+}
+
+static void sqm_resolve_oaf_mode(const struct zc_uci_sec *wan,
+				 bool *en_oaf_db, bool *en_custom);
 
 static int sync_mac_policy_runtime(const struct zc_uci_doc *opt_doc, bool force_apply)
 {
@@ -2366,13 +2378,21 @@ static int cmd_status_json(void)
 	uint32_t weights[8], uci_weights[8];
 	bool strict_q0 = false;
 	bool queue_split = (qst->flags & ZTE_NPU_QOS_F_QUEUE_SPLIT) != 0U;
-	bool oaf_db_present = sqm_oaf_db_present();
+	bool en_oaf_db = true, en_custom_oaf = true;
+	bool profile_balanced = false;
+	uint32_t uci_ds_bt_pct = 65U, uci_ds_bulk_pct = 85U;
+	struct zc_oaf_db_info dbi;
+	(void)zc_oaf_inspect_db(ZTE_OAF_DB_DEFAULT_PATH, &dbi);
 	memcpy(weights, g_default_weights, sizeof(weights));
 	if (zc_uci_load(SQM_UCI_PATH, &uci_doc) == 0) {
 		const struct zc_uci_sec *wan_sec = zc_uci_find_named(&uci_doc, "wan", "wan");
 		if (wan_sec) {
 			(void)parse_weights_str(zc_uci_get(wan_sec, "wan_weights", NULL), weights);
 			strict_q0 = zc_uci_get_bool(wan_sec, "strict_q0", false);
+			sqm_resolve_oaf_mode(wan_sec, &en_oaf_db, &en_custom_oaf);
+			profile_balanced = sqm_uci_profile_is_balanced(wan_sec);
+			uci_ds_bt_pct = zc_uci_get_u32(wan_sec, "ds_bt_percent", 65U);
+			uci_ds_bulk_pct = zc_uci_get_u32(wan_sec, "ds_bulk_percent", 85U);
 		}
 		zc_uci_free(&uci_doc);
 	}
@@ -2529,7 +2549,12 @@ static int cmd_status_json(void)
 		      "\"active_p2p_clients\":%u,\"policy_gen\":%u,"
 		      "\"flow_caps\":%u,\"cap_buckets\":%u,\"cap_buckets_max\":%u,"
 		      "\"seddr_mb\":%u,\"port_hw_hits\":%llu,\"strict_q0\":%s,"
-		      "\"queue_split\":%s,\"oaf_db_present\":%s,"
+		      "\"queue_split\":%s,\"profile\":\"%s\","
+		      "\"ds_bt_percent\":%u,\"ds_bulk_percent\":%u,"
+		      "\"oaf_db_present\":%s,\"oaf_db_valid\":%s,"
+		      "\"oaf_db_ver\":%u,\"oaf_db_size\":%llu,"
+		      "\"oaf_db_apps\":%u,\"oaf_db_domains\":%u,\"oaf_db_sigs\":%u,"
+		      "\"oaf_db_enabled\":%s,\"custom_oaf_enabled\":%s,"
 		      "\"uci_weights\":[%u,%u,%u,%u,%u,%u,%u,%u]},",
 		      (int)snap->active_probes,
 		      (unsigned int)(snap->probes_max ? snap->probes_max : 512U),
@@ -2544,7 +2569,18 @@ static int cmd_status_json(void)
 		      (unsigned long long)snap->port_hw_hits,
 		      strict_q0 ? "true" : "false",
 		      queue_split ? "true" : "false",
-		      oaf_db_present ? "true" : "false",
+		      profile_balanced ? "balanced" : "smart",
+		      (unsigned int)uci_ds_bt_pct,
+		      (unsigned int)uci_ds_bulk_pct,
+		      dbi.present ? "true" : "false",
+		      dbi.valid ? "true" : "false",
+		      (unsigned int)dbi.ver,
+		      (unsigned long long)dbi.size,
+		      (unsigned int)dbi.app_count,
+		      (unsigned int)dbi.domains,
+		      (unsigned int)dbi.sigs,
+		      en_oaf_db ? "true" : "false",
+		      en_custom_oaf ? "true" : "false",
 		      (unsigned int)uci_weights[0], (unsigned int)uci_weights[1],
 		      (unsigned int)uci_weights[2], (unsigned int)uci_weights[3],
 		      (unsigned int)uci_weights[4], (unsigned int)uci_weights[5],
@@ -4223,26 +4259,37 @@ static void sync_dnsmasq_sets(bool enable_dns, const struct zc_buf *dnsmasq_rule
 static void sqm_resolve_oaf_mode(const struct zc_uci_sec *wan,
 				 bool *en_oaf_db, bool *en_custom)
 {
-	const char *m = zc_uci_get(wan, "oaf_mode", "");
-	if (!m || !*m)
-		m = zc_uci_get(wan, "mode", "");
-
-	if (m && strcasecmp(m, "custom_only") == 0) {
-		*en_oaf_db = false;
-		*en_custom = true;
-	} else if (m && strcasecmp(m, "builtin_only") == 0) {
-		*en_oaf_db = true;
-		*en_custom = false;
-	} else {
-		if (wan && zc_uci_get(wan, "enable_oaf_db", NULL) != NULL)
-			*en_oaf_db = zc_uci_get_bool(wan, "enable_oaf_db", true);
-		else
-			*en_oaf_db = zc_uci_get_bool(wan, "enable_oaf_sigs", true);
-		*en_custom = zc_uci_get_bool(wan, "enable_custom_oaf", true);
-	}
+	/*
+	 * Zero-builtin architecture: /etc/sqm-npu/oaf.db is strictly user-uploaded,
+	 * so retired legacy oaf_mode='custom_only'/'builtin_only' must never mask
+	 * explicit enable_oaf_db / enable_custom_oaf switches across sysupgrade.
+	 */
+	if (wan && zc_uci_get(wan, "enable_oaf_db", NULL) != NULL)
+		*en_oaf_db = zc_uci_get_bool(wan, "enable_oaf_db", true);
+	else
+		*en_oaf_db = zc_uci_get_bool(wan, "enable_oaf_sigs", true);
+	*en_custom = zc_uci_get_bool(wan, "enable_custom_oaf", true);
 }
 
 static int cmd_apply_policy(bool write_stamp, bool allow_dedup);
+
+static void sqm_refresh_tmpfs_catalog_quiet(const struct zc_uci_sec *wan)
+{
+	bool en_oaf = true, en_cust = true;
+	struct zc_buf dummy_cmd;
+	struct zc_oaf_catalog cat;
+
+	sqm_resolve_oaf_mode(wan, &en_oaf, &en_cust);
+	memset(&cat, 0, sizeof(cat));
+	zc_buf_init(&dummy_cmd, 2048);
+	if (zc_oaf_build_sqm_cmds(NULL, en_oaf, NULL, en_cust,
+				  &dummy_cmd, NULL, NULL, &cat) == 0)
+		zc_oaf_catalog_save_tmpfs(&cat);
+	if (dummy_cmd.data)
+		zc_secure_zero(dummy_cmd.data, dummy_cmd.len);
+	zc_buf_free(&dummy_cmd);
+	zc_oaf_catalog_free(&cat);
+}
 
 static int cmd_oaf_reload(void)
 {
@@ -4258,16 +4305,18 @@ static int cmd_oaf_reload(void)
 	const struct zc_uci_sec *wan = zc_uci_find_named(&doc, "wan", "wan");
 	if (wan)
 		sq_enabled = zc_uci_get_bool(wan, "enabled", false);
-	zc_uci_free(&doc);
 
 	char stamp_rel[384];
 	(void)unlink(zc_rel_path(SQM_APPLY_STAMP_PATH, stamp_rel, sizeof(stamp_rel)));
 
 	if (!sq_enabled) {
+		sqm_refresh_tmpfs_catalog_quiet(wan);
+		zc_uci_free(&doc);
 		(void)zc_npu_sqm_cmd("domain clear\nsig clear\n", 23U);
 		sync_dnsmasq_sets(false, NULL);
 		return 0;
 	}
+	zc_uci_free(&doc);
 
 	/*
 	 * Re-evaluate full policy atomically so 0 <-> >0 OAF rule transitions
@@ -4275,6 +4324,87 @@ static int cmd_oaf_reload(void)
 	 * Q0 safety cap, nft classify chain, dnsmasq sets, and autorate args.
 	 */
 	return cmd_apply_policy(true, false);
+}
+
+static int cmd_oaf_install(const char *src_path)
+{
+	char src_rel[384], dir_rel[384], tmp_rel[416], dst_rel[384];
+	struct zc_oaf_db_info dbi;
+	int rc;
+
+	if (!src_path || strncmp(src_path, "/tmp/", 5) != 0 ||
+	    strstr(src_path, "..") != NULL) {
+		fprintf(stderr, "sqm-npu-ctl: invalid staging path\n");
+		return 1;
+	}
+
+	rc = zc_oaf_inspect_db(src_path, &dbi);
+	if (rc < 0 || !dbi.valid) {
+		(void)unlink(zc_rel_path(src_path, src_rel, sizeof(src_rel)));
+		if (rc == -EBADMSG)
+			fprintf(stderr, "无效的 oaf.db：CRC32 校验失败（文件已损坏）\n");
+		else if (rc == -E2BIG)
+			fprintf(stderr, "无效的 oaf.db：体积超过 256 KiB 或记录数超过 16384 上限\n");
+		else
+			fprintf(stderr,
+				"无效的 oaf.db：需为 ZOAF v1/v2 编译格式（请勿直接上传原始 feature3.0 .bin 或 .cfg 文本）\n");
+		return 1;
+	}
+
+	(void)mkdir(zc_rel_path("/etc/sqm-npu", dir_rel, sizeof(dir_rel)), 0755);
+	snprintf(tmp_rel, sizeof(tmp_rel), "%s/.oaf.db.tmp.%d", dir_rel, (int)getpid());
+	const char *srel = zc_rel_path(src_path, src_rel, sizeof(src_rel));
+	const char *drel = zc_rel_path(ZTE_OAF_DB_DEFAULT_PATH, dst_rel, sizeof(dst_rel));
+
+	int in_fd = open(srel, O_RDONLY);
+	if (in_fd < 0) {
+		fprintf(stderr, "sqm-npu-ctl: cannot open %s: %s\n", src_path, strerror(errno));
+		return 1;
+	}
+	int out_fd = open(tmp_rel, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (out_fd < 0) {
+		fprintf(stderr, "sqm-npu-ctl: cannot create %s: %s\n", tmp_rel, strerror(errno));
+		close(in_fd);
+		(void)unlink(srel);
+		return 1;
+	}
+
+	uint8_t buf[8192];
+	ssize_t n;
+	int copy_err = 0;
+	while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+		ssize_t off = 0;
+		while (off < n) {
+			ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+			if (w < 0) {
+				if (errno == EINTR)
+					continue;
+				copy_err = errno;
+				break;
+			}
+			off += w;
+		}
+		if (copy_err)
+			break;
+	}
+	if (n < 0)
+		copy_err = errno;
+	close(in_fd);
+	(void)unlink(srel);
+
+	if (copy_err == 0 && fsync(out_fd) != 0)
+		copy_err = errno;
+	if (close(out_fd) != 0 && copy_err == 0)
+		copy_err = errno;
+	if (copy_err != 0 || rename(tmp_rel, drel) != 0) {
+		int e = copy_err ? copy_err : errno;
+		(void)unlink(tmp_rel);
+		fprintf(stderr, "sqm-npu-ctl: failed to install %s: %s\n",
+			ZTE_OAF_DB_DEFAULT_PATH, strerror(e));
+		return 1;
+	}
+
+	return cmd_oaf_reload();
 }
 
 static bool append_nft_port_match(struct zc_buf *nb, const char *proto,
@@ -4894,7 +5024,8 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	uint32_t weights[8];
 	(void)parse_weights_str(zc_uci_get(wan, "wan_weights", NULL), weights);
 
-	/* Build OAF rule bundle first to evaluate strict dual gating (enabled && total_oaf_rules > 0) */
+	/* Build OAF rule bundle first to evaluate strict dual gating (enabled && profile!=balanced && total_oaf_rules > 0) */
+	bool profile_balanced = sqm_uci_profile_is_balanced(wan);
 	bool en_oaf = true, en_cust = true;
 	sqm_resolve_oaf_mode(wan, &en_oaf, &en_cust);
 
@@ -4905,26 +5036,59 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	memset(&oaf_cat, 0, sizeof(oaf_cat));
 	zc_buf_init(&oaf_cmd, 4096);
 	zc_buf_init(&dns_buf, 4096);
-	int oaf_rc = zc_oaf_build_sqm_cmds(NULL, en_oaf, NULL, en_cust,
-					   &oaf_cmd, &dns_buf, &oaf_st, &oaf_cat);
-	if (oaf_rc < 0) {
-		fprintf(stderr,
-			"sqm-npu-ctl: OAF rule build failed (%s)\n",
-			strerror(-oaf_rc));
-		if (oaf_cmd.data)
-			zc_secure_zero(oaf_cmd.data, oaf_cmd.len);
-		zc_buf_free(&oaf_cmd);
-		zc_buf_free(&dns_buf);
-		zc_oaf_catalog_free(&oaf_cat);
-		zc_uci_free(&doc);
-		return 1;
+	if (profile_balanced) {
+		zc_buf_puts(&oaf_cmd, "oaf begin\noaf commit\n");
+	} else {
+		int oaf_rc = zc_oaf_build_sqm_cmds(NULL, en_oaf, NULL, en_cust,
+						   &oaf_cmd, &dns_buf, &oaf_st, &oaf_cat);
+		if (oaf_rc < 0) {
+			fprintf(stderr,
+				"sqm-npu-ctl: OAF rule build failed (%s)\n",
+				strerror(-oaf_rc));
+			if (oaf_cmd.data)
+				zc_secure_zero(oaf_cmd.data, oaf_cmd.len);
+			zc_buf_free(&oaf_cmd);
+			zc_buf_free(&dns_buf);
+			zc_oaf_catalog_free(&oaf_cat);
+			zc_uci_free(&doc);
+			return 1;
+		}
 	}
 
 	uint32_t total_oaf_rules = oaf_st.db_domains + oaf_st.db_sigs +
 				   oaf_st.custom_domains + oaf_st.custom_sigs;
-	bool is_smart = (total_oaf_rules > 0U);
+	bool is_smart = (!profile_balanced && total_oaf_rules > 0U);
 	bool strict_q0 = is_smart && zc_uci_get_bool(wan, "strict_q0", false);
 	bool en_dns = is_smart && zc_uci_get_bool(wan, "enable_dns_sets", true);
+
+	uint32_t ds_bt_mode_cfg = parse_ds_bt_mode_str(zc_uci_get(wan, "ds_bt_mode", "auto"));
+	uint32_t ds_bt_mode = is_smart ? ds_bt_mode_cfg : 0U;
+	uint32_t ds_bt_pct = zc_uci_get_u32(wan, "ds_bt_percent", 65U);
+	uint32_t ds_bulk_pct = zc_uci_get_u32(wan, "ds_bulk_percent", 85U);
+	if (ds_bt_pct < 10U)
+		ds_bt_pct = 10U;
+	if (ds_bt_pct > 95U)
+		ds_bt_pct = 95U;
+	if (ds_bulk_pct < 20U)
+		ds_bulk_pct = 20U;
+	if (ds_bulk_pct > 98U)
+		ds_bulk_pct = 98U;
+
+	uint32_t ds_bt_kbps = 0U, ds_bulk_kbps = 0U;
+	if (is_smart && download > 0U && (ds_bt_mode == 1U || ds_bt_mode == 3U)) {
+		ds_bt_kbps = (uint32_t)(((uint64_t)download * ds_bt_pct) / 100ULL);
+		if (ds_bt_kbps > 0U && ds_bt_kbps < 64U)
+			ds_bt_kbps = 64U;
+		ds_bulk_kbps = (uint32_t)(((uint64_t)download * ds_bulk_pct) / 100ULL);
+		if (ds_bulk_kbps > 0U && ds_bulk_kbps < 64U)
+			ds_bulk_kbps = 64U;
+	}
+
+	uint32_t trust_dscp = is_smart ? zc_uci_get_u32(wan, "trust_dscp", 0U) : 0U;
+	if (trust_dscp > 2U)
+		trust_dscp = 2U;
+	uint32_t wash_dscp_up = zc_uci_get_bool(wan, "wash_dscp_up", false) ? 1U : 0U;
+	uint32_t wash_dscp_down = zc_uci_get_bool(wan, "wash_dscp_down", false) ? 1U : 0U;
 
 	int rc = 0;
 
@@ -5122,9 +5286,13 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		const char *safe_wan_l3 = (wan_l3[0] && (strcmp(wan_l3, "auto") == 0 ||
 					   zc_valid_ifname(wan_l3))) ? wan_l3 : "auto";
 		zc_buf_printf(&kcmd,
-			      "config wan_dev=%s enabled=0 bw_up_kbps=%u bw_down_kbps=%u tz_offset_min=%d\n"
+			      "config wan_dev=%s enabled=0 bw_up_kbps=%u bw_down_kbps=%u tz_offset_min=%d "
+			      "ds_bt_mode=%u ds_bt_rate_kbps=%u ds_bulk_rate_kbps=%u "
+			      "trust_dscp=%u wash_dscp_up=%u wash_dscp_down=%u\n"
 			      "whitelist clear\nmac-policy clear\n",
-			      safe_wan_l3, upload, download, tz_min);
+			      safe_wan_l3, upload, download, tz_min,
+			      ds_bt_mode, ds_bt_kbps, ds_bulk_kbps,
+			      trust_dscp, wash_dscp_up, wash_dscp_down);
 
 		for (const struct zc_uci_opt *o = wan->opts; o; o = o->next) {
 			if (!strcmp(o->key, "whitelist_ip") && o->val && *o->val) {
@@ -5159,7 +5327,10 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 					strerror(-rc));
 				err = 1;
 			} else {
-				zc_oaf_catalog_save_tmpfs(&oaf_cat);
+				if (!profile_balanced)
+					zc_oaf_catalog_save_tmpfs(&oaf_cat);
+				else
+					sqm_refresh_tmpfs_catalog_quiet(wan);
 			}
 		}
 	}
@@ -5357,7 +5528,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 			ar_q0_pct = 100U;
 		FILE *af = fopen(ar_path, "w");
 		if (af) {
-			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n0\n0\n0\n%u\n",
+			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n",
 				safe_wan_phys,
 				(download > 0 && lan_csv[0]) ? lan_csv : "none",
 				upload, download,
@@ -5366,6 +5537,9 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				zc_uci_get_u32(wan, "autorate_dec_ms", 12U),
 				min_pct,
 				max_pct,
+				ds_bt_mode,
+				ds_bt_pct,
+				ds_bulk_pct,
 				ar_q0_pct);
 			fclose(af);
 		}
@@ -6094,7 +6268,8 @@ static bool sqm_ctl_cmd_is_mutating(const char *sub, int argc, char **argv)
 	       !strcmp(sub, "hist-clear") || !strcmp(sub, "sync-mac-policy") ||
 	       !strcmp(sub, "apply") || !strcmp(sub, "start") ||
 	       !strcmp(sub, "reload") || !strcmp(sub, "stop") ||
-	       !strcmp(sub, "oaf-reload") || !strcmp(sub, "set-weights") ||
+	       !strcmp(sub, "oaf-reload") || !strcmp(sub, "oaf-install") ||
+	       !strcmp(sub, "set-weights") ||
 	       !strcmp(sub, "flow-limit") || !strcmp(sub, "app-limit") ||
 	       !strcmp(sub, "host-limit") || !strcmp(sub, "unlearn") ||
 	       !strcmp(sub, "whitelist-add") || !strcmp(sub, "whitelist-del") ||
@@ -6149,6 +6324,9 @@ int sqm_npu_ctl_main(int argc, char **argv)
 		rc = cmd_stop_policy();
 	} else if (!strcmp(sub, "oaf-reload")) {
 		rc = cmd_oaf_reload();
+		need_procd_notify = (rc == 0);
+	} else if (!strcmp(sub, "oaf-install") && argc >= 3) {
+		rc = cmd_oaf_install(argv[2]);
 		need_procd_notify = (rc == 0);
 	} else if (!strcmp(sub, "set-weights")) {
 		rc = cmd_set_weights(argc, argv);

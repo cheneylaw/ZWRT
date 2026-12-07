@@ -785,21 +785,46 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 			      struct dns_dom_table *dt,
 			      struct oaf_uniq_set *uniq_doms,
 			      struct oaf_uniq_set *uniq_sigs,
-			      struct zc_oaf_load_stats *st)
+			      struct zc_oaf_load_stats *st,
+			      struct zc_oaf_db_info *info_out)
 {
 	char rel[384];
 	FILE *fp = fopen(zc_rel_path(db_path, rel, sizeof(rel)), "rb");
 	struct stat sb;
 	uint8_t hdr[28];
 
-	if (!fp)
-		return -errno;
-	if (fstat(fileno(fp), &sb) != 0 || sb.st_size < (off_t)sizeof(hdr)) {
+	if (info_out)
+		memset(info_out, 0, sizeof(*info_out));
+
+	if (!fp) {
+		int e = -errno;
+		if (info_out)
+			info_out->err_code = e;
+		return e;
+	}
+	if (fstat(fileno(fp), &sb) != 0) {
+		int e = -errno;
 		fclose(fp);
+		if (info_out) {
+			info_out->present = true;
+			info_out->err_code = e;
+		}
+		return e;
+	}
+	if (info_out) {
+		info_out->present = true;
+		info_out->size = sb.st_size > 0 ? (uint64_t)sb.st_size : 0ULL;
+	}
+	if (sb.st_size < (off_t)sizeof(hdr)) {
+		fclose(fp);
+		if (info_out)
+			info_out->err_code = -EINVAL;
 		return -EINVAL;
 	}
 	if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
 		fclose(fp);
+		if (info_out)
+			info_out->err_code = -EINVAL;
 		return -EINVAL;
 	}
 	uint16_t ver = rd_le16(hdr + 4);
@@ -808,8 +833,12 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 	    (ver != 1U && ver != 2U) ||
 	    flags != 0U) {
 		fclose(fp);
+		if (info_out)
+			info_out->err_code = -EINVAL;
 		return -EINVAL;
 	}
+	if (info_out)
+		info_out->ver = ver;
 
 	uint32_t rec_cnt = rd_le32(hdr + 16);
 	uint32_t plen = rd_le32(hdr + 20);
@@ -817,28 +846,45 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 
 	if (plen > 262144U || rec_cnt > 16384U) {
 		fclose(fp);
+		if (info_out)
+			info_out->err_code = -E2BIG;
 		return -E2BIG;
 	}
 	if ((uint64_t)sb.st_size != 28ULL + (uint64_t)plen) {
 		fclose(fp);
+		if (info_out)
+			info_out->err_code = -EINVAL;
 		return -EINVAL;
 	}
 	if (plen == 0U) {
 		fclose(fp);
-		if (rec_cnt != 0U)
+		if (rec_cnt != 0U) {
+			if (info_out)
+				info_out->err_code = -EINVAL;
 			return -EINVAL;
-		return (expected_crc == zc_crc32_ieee((const uint8_t *)"", 0U)) ?
-		       0 : -EBADMSG;
+		}
+		if (expected_crc == zc_crc32_ieee((const uint8_t *)"", 0U)) {
+			if (info_out)
+				info_out->valid = true;
+			return 0;
+		}
+		if (info_out)
+			info_out->err_code = -EBADMSG;
+		return -EBADMSG;
 	}
 
 	uint8_t *payload = malloc(plen);
 	if (!payload) {
 		fclose(fp);
+		if (info_out)
+			info_out->err_code = -ENOMEM;
 		return -ENOMEM;
 	}
 	if (fread(payload, 1, plen, fp) != plen) {
 		fclose(fp);
 		free(payload);
+		if (info_out)
+			info_out->err_code = -EIO;
 		return -EIO;
 	}
 	fclose(fp);
@@ -846,6 +892,8 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 	if (zc_crc32_ieee(payload, plen) != expected_crc) {
 		zc_secure_zero(payload, plen);
 		free(payload);
+		if (info_out)
+			info_out->err_code = -EBADMSG;
 		return -EBADMSG;
 	}
 
@@ -880,9 +928,11 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 						rc = -ENOMEM;
 						break;
 					}
-					if (st)
-						st->db_domains++;
 				}
+				if (st)
+					st->db_domains++;
+				if (info_out)
+					info_out->domains++;
 				off += 3U + slen;
 			} else if (kind == 2U) {
 				if (off + 15U > plen) { rc = -EINVAL; break; }
@@ -930,9 +980,11 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 						rc = -ENOMEM;
 						break;
 					}
-					if (st)
-						st->db_sigs++;
 				}
+				if (st)
+					st->db_sigs++;
+				if (info_out)
+					info_out->sigs++;
 				off += tot;
 			} else {
 				rc = -EINVAL;
@@ -950,15 +1002,19 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 					rc = -EINVAL;
 					break;
 				}
-				char lbl[56];
-				memcpy(lbl, payload + off + 5U, ll);
-				lbl[ll] = '\0';
-				bool ok = catalog_upsert(cat, app_id, cat_id, false, lbl);
-				zc_secure_zero(lbl, sizeof(lbl));
-				if (!ok) {
-					rc = -ENOMEM;
-					break;
+				if (cat) {
+					char lbl[56];
+					memcpy(lbl, payload + off + 5U, ll);
+					lbl[ll] = '\0';
+					bool ok = catalog_upsert(cat, app_id, cat_id, false, lbl);
+					zc_secure_zero(lbl, sizeof(lbl));
+					if (!ok) {
+						rc = -ENOMEM;
+						break;
+					}
 				}
+				if (info_out)
+					info_out->app_count++;
 				off += 5U + ll;
 			} else if (kind == 1U) {
 				if (off + 6U > plen) { rc = -EINVAL; break; }
@@ -984,9 +1040,11 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 						rc = -ENOMEM;
 						break;
 					}
-					if (st)
-						st->db_domains++;
 				}
+				if (st)
+					st->db_domains++;
+				if (info_out)
+					info_out->domains++;
 				off += 6U + slen;
 			} else if (kind == 2U) {
 				if (off + 18U > plen) { rc = -EINVAL; break; }
@@ -1036,9 +1094,11 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 						rc = -ENOMEM;
 						break;
 					}
-					if (st)
-						st->db_sigs++;
 				}
+				if (st)
+					st->db_sigs++;
+				if (info_out)
+					info_out->sigs++;
 				off += tot;
 			} else {
 				rc = -EINVAL;
@@ -1050,8 +1110,24 @@ static int load_binary_oaf_db(const char *db_path, bool emit_rules,
 	if (rc == 0 && off != (size_t)plen)
 		rc = -EINVAL;
 
+	if (info_out) {
+		info_out->err_code = rc;
+		info_out->valid = (rc == 0);
+	}
+
 	zc_secure_zero(payload, plen);
 	free(payload);
+	return rc;
+}
+
+int zc_oaf_inspect_db(const char *db_path, struct zc_oaf_db_info *info_out)
+{
+	const char *p = (db_path && *db_path) ? db_path : ZTE_OAF_DB_DEFAULT_PATH;
+	struct zc_oaf_db_info local_info;
+	int rc = load_binary_oaf_db(p, false, NULL, NULL, NULL, NULL, NULL,
+				    NULL, &local_info);
+	if (info_out)
+		*info_out = local_info;
 	return rc;
 }
 
@@ -1846,7 +1922,7 @@ int zc_oaf_build_sqm_cmds(const char *db_path, bool enable_builtin,
 	if (enable_builtin) {
 		const char *p = (db_path && *db_path) ? db_path : ZTE_OAF_DB_DEFAULT_PATH;
 		rc = load_binary_oaf_db(p, true, &cat, &stage_cmds, &dt,
-					&uniq_doms, &uniq_sigs, &st);
+					&uniq_doms, &uniq_sigs, &st, NULL);
 		if (rc < 0 && rc != -ENOENT)
 			goto out_fail;
 		rc = 0;

@@ -1082,7 +1082,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
  
 --- /dev/null
 +++ b/net/netfilter/nf_flow_table_sqm.c
-@@ -0,0 +1,7598 @@
+@@ -0,0 +1,7827 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * NPU-SQM v5: 1000-slot PPU SRAM L3/L4/L7 DPI integration (D-07 + D-11),
@@ -1547,7 +1547,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	u8				enabled;
 +	u8				sensitivity;
 +	u8				ds_bt_mode;
-+	u8				trust_dscp;	/* 0=off, 1=all, 2=whitelist */
++	u8				trust_dscp;	/* 0=off, 1=whitelist, 2=all_lan */
 +	u8				wash_dscp_up;
 +	u8				wash_dscp_down;
 +	s32				tz_offset_min;
@@ -3366,7 +3366,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	return false;
 +}
 +
-+static __maybe_unused u8 nf_sqm_extract_dsfield(const struct sk_buff *skb, u8 l3num)
++static u8 nf_sqm_extract_dsfield(const struct sk_buff *skb, u8 l3num)
 +{
 +	if (unlikely(!skb))
 +		return 0;
@@ -3387,6 +3387,59 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		return (ip6h && ip6h->version == 6) ? ipv6_get_dsfield(ip6h) : 0;
 +	}
 +	return 0;
++}
++
++static bool nf_sqm_dscp_to_queue(u8 dscp, u8 *q, u8 *flags, u16 *meta)
++{
++	switch (dscp) {
++	case 46: /* EF: VoIP / ultra-low-latency voice */
++	case 48: /* CS6: network control */
++	case 56: /* CS7 */
++		*q = 0U;
++		*flags = NF_SQM_F_FAST;
++		*meta = NF_SQM_TAG_BITS(NF_SQM_TAG_DSCP);
++		return true;
++	case 40: /* CS5 */
++	case 44: /* VOICE-ADMIT */
++	case 34: /* AF41 */
++	case 36: /* AF42 */
++	case 38: /* AF43 */
++		*q = 1U;
++		*flags = NF_SQM_F_FAST;
++		*meta = NF_SQM_TAG_BITS(NF_SQM_TAG_DSCP);
++		return true;
++	case 32: /* CS4 */
++	case 26: /* AF31 */
++	case 28: /* AF32 */
++	case 30: /* AF33 */
++		*q = 2U;
++		*flags = NF_SQM_F_FAST;
++		*meta = NF_SQM_TAG_BITS(NF_SQM_TAG_DSCP);
++		return true;
++	case 18: /* AF21 */
++	case 20: /* AF22 */
++	case 22: /* AF23 */
++	case 24: /* CS3 */
++		*q = 3U;
++		*flags = NF_SQM_F_FAST;
++		*meta = NF_SQM_TAG_BITS(NF_SQM_TAG_DSCP);
++		return true;
++	case 10: /* AF11 */
++	case 12: /* AF12 */
++	case 14: /* AF13 */
++		*q = 6U;
++		*flags = NF_SQM_F_FAST;
++		*meta = NF_SQM_FIN_BULK | NF_SQM_TAG_BITS(NF_SQM_TAG_DSCP);
++		return true;
++	case 8:  /* CS1 */
++	case 1:  /* LE (RFC 8622 Lower Effort) */
++		*q = 7U;
++		*flags = NF_SQM_F_FAST | NF_SQM_F_BT;
++		*meta = NF_SQM_TAG_BITS(NF_SQM_TAG_DSCP);
++		return true;
++	default:
++		return false;
++	}
 +}
 +
 +static unsigned int nf_sqm_copy_host_tail(const u8 *raw, unsigned int raw_len,
@@ -4398,9 +4451,9 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +{
 +	struct nf_sqm_net *sqm;
 +	struct nf_sqm_addr lan_ip, peer_ip;
-+	u16 lan_port = 0, peer_port = 0, meta_bits = 0;
++	u16 lan_port = 0, peer_port = 0, meta_bits = 0, ect_flag = 0;
 +	u16 app_id = 0, mac_gen = 0;
-+	u8 family = 0, l4proto = 0, q = 4U, flags = 0, pkts = 0;
++	u8 family = 0, l4proto = 0, q = 4U, flags = 0, pkts = 0, dsfield = 0;
 +	u8 mac_addr[ETH_ALEN], mac_slot = 0, cat_id = 0;
 +	u8 mac_pol = NF_SQM_MAC_POL_NONE, mac_pol_q = 1U;
 +	unsigned int payload_off = 0, avail = 0, inspect_len = 0, cap_bytes;
@@ -4460,6 +4513,14 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +					    &l4proto);
 +		if (family != NFPROTO_IPV4 && family != NFPROTO_IPV6)
 +			return true;
++
++		if (sq_en &&
++		    (split_en || READ_ONCE(sqm->wash_dscp_up) ||
++		     READ_ONCE(sqm->wash_dscp_down))) {
++			dsfield = nf_sqm_extract_dsfield(skb, family);
++			if (dsfield & INET_ECN_MASK)
++				ect_flag = NF_SQM_FIN_ECT;
++		}
 +
 +		raw_mark = READ_ONCE(ct->mark);
 +		if (raw_mark == NF_SQM_MARK_L7_DROP &&
@@ -4545,8 +4606,17 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		 * Strict Dual Gate: when SQM is disabled OR zero OAF rules are
 +		 * loaded (!split_en), never perform L7 observation or built-in
 +		 * queue classification; admit immediately on packet 1.
++		 * If hardware DSCP wash is enabled, only stamp NF_SQM_FIN_ECT
++		 * (flags=0, non-explicit) on ECN-capable flows so wash skips them.
 +		 */
 +		if (!split_en || (raw_mark && !had_mark)) {
++			if (!split_en && !raw_mark && ect_flag && sq_en &&
++			    (READ_ONCE(sqm->wash_dscp_up) ||
++			     READ_ONCE(sqm->wash_dscp_down)))
++				WRITE_ONCE(ct->mark,
++					   nf_sqm_encode_final_mark(
++						   nf_sqm_ct_hash_q8(ct), 0U,
++						   NF_SQM_FIN_ECT));
 +			if (mac_slot) {
 +				if (sq_en) {
 +					spin_lock_bh(&sqm->lock);
@@ -4565,6 +4635,9 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +
 +	if (had_mark && (flags & (NF_SQM_F_FINAL | NF_SQM_F_FAST |
 +				  NF_SQM_F_PINNED | NF_SQM_F_EXEMPT))) {
++		if (ect_flag && (flags & NF_SQM_F_FINAL) &&
++		    !(meta_bits & NF_SQM_FIN_ECT))
++			WRITE_ONCE(ct->mark, raw_mark | NF_SQM_FIN_ECT);
 +		if (mac_slot) {
 +			spin_lock_bh(&sqm->lock);
 +			nf_sqm_mac_acct_locked(sqm, mac_slot, !pkt_from_lan,
@@ -4587,13 +4660,26 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +					       app_id, 1ULL, skb->len, false, now);
 +		spin_unlock_bh(&sqm->lock);
 +		if (wl_hit) {
++			u8 wq = nf_sqm_ct_hash_q8(ct), wf = NF_SQM_F_EXEMPT;
++			u16 wm = ect_flag;
++			u8 td = READ_ONCE(sqm->trust_dscp);
++
++			if (pkt_from_lan && td >= 1U) {
++				u8 dq = 4U, df = 0U;
++				u16 dm = 0U;
++
++				if (nf_sqm_dscp_to_queue(dsfield >> 2, &dq, &df, &dm)) {
++					wq = dq;
++					wf = NF_SQM_F_EXEMPT | NF_SQM_F_FAST;
++					wm = dm | ect_flag;
++				}
++			}
 +			atomic64_inc(&sqm->whitelist_hits);
 +			if (mac_slot)
 +				nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen,
 +						   cat_id, app_id);
 +			WRITE_ONCE(ct->mark,
-+				   nf_sqm_encode_final_mark(nf_sqm_ct_hash_q8(ct),
-+							    NF_SQM_F_EXEMPT, 0U));
++				   nf_sqm_encode_final_mark(wq, wf, wm));
 +			return true;
 +		}
 +	}
@@ -4692,7 +4778,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			spin_unlock_bh(&sqm->lock);
 +			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, cat_id, app_id);
 +			atomic64_inc(&sqm->dpi_sni);
-+			WRITE_ONCE(ct->mark, nf_sqm_encode_final_mark(dq, df, dm));
++			WRITE_ONCE(ct->mark,
++				   nf_sqm_encode_final_mark(dq, df, dm | ect_flag));
 +			return true;
 +		}
 +	}
@@ -4726,7 +4813,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			spin_unlock_bh(&sqm->lock);
 +			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, cat_id, app_id);
 +			atomic64_inc(&sqm->dpi_sig);
-+			WRITE_ONCE(ct->mark, nf_sqm_encode_final_mark(sq, sf, sm));
++			WRITE_ONCE(ct->mark,
++				   nf_sqm_encode_final_mark(sq, sf, sm | ect_flag));
 +			return true;
 +		}
 +	}
@@ -4766,7 +4854,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			spin_unlock_bh(&sqm->lock);
 +			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, cat_id, app_id);
 +			atomic64_inc(&sqm->dpi_sig);
-+			WRITE_ONCE(ct->mark, nf_sqm_encode_final_mark(sq, sf, sm));
++			WRITE_ONCE(ct->mark,
++				   nf_sqm_encode_final_mark(sq, sf, sm | ect_flag));
 +			return true;
 +		}
 +	}
@@ -4796,7 +4885,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +						       skb->len, true, now);
 +			spin_unlock_bh(&sqm->lock);
 +			nf_sqm_ct_tag_save(sqm, ct, mac_slot, mac_gen, cat_id, app_id);
-+			WRITE_ONCE(ct->mark, nf_sqm_encode_final_mark(eq, ef, em));
++			WRITE_ONCE(ct->mark,
++				   nf_sqm_encode_final_mark(eq, ef, em | ect_flag));
 +			return true;
 +		}
 +	}
@@ -4822,14 +4912,18 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	}
 +
 +	/*
-+	 * Negative-Match Fast-Release: no OAF rule matched. Mark NF_SQM_F_FINAL
-+	 * without PINNED/FAST/BT (unless overridden by explicit MAC policy) so
++	 * Negative-Match Fast-Release: no OAF rule matched. When trust_dscp==2
++	 * (Trust All LAN DSCP), honor valid LAN DSCP marks without forging
++	 * built-in app_id/cat_id; otherwise mark NF_SQM_F_FINAL non-explicit so
 +	 * hardware flow offload admits immediately into default_qmask pool.
 +	 */
 +	{
 +		u8 def_q = 4U, def_f = 0U;
 +		u16 def_m = NF_SQM_TAG_BITS(NF_SQM_TAG_DEFAULT);
 +
++		if (pkt_from_lan && READ_ONCE(sqm->trust_dscp) == 2U)
++			nf_sqm_dscp_to_queue(dsfield >> 2, &def_q, &def_f, &def_m);
++		def_m |= ect_flag;
 +		nf_sqm_apply_mac_pol_mark(mac_pol, mac_pol_q, &def_q, &def_f, &def_m);
 +		if (mac_slot)
 +			nf_sqm_mac_acct_locked(sqm, mac_slot, !pkt_from_lan,
@@ -5333,7 +5427,10 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		 rt_pps_sec >= NF_SQM_HI_LIGHT_RT_PPS)
 +		new_stage = NF_SQM_HI_LIGHT;
 +
-+	if (new_stage > NF_SQM_HI_IDLE) {
++	if (!nf_sqm_split_active(sqm)) {
++		if (cur_stage > NF_SQM_HI_IDLE)
++			WRITE_ONCE(sqm->hi_prio_busy, NF_SQM_HI_IDLE);
++	} else if (new_stage > NF_SQM_HI_IDLE) {
 +		if (new_stage >= cur_stage) {
 +			sqm->hi_busy_until = now + NF_SQM_HI_HOLD_JIFFIES;
 +			WRITE_ONCE(sqm->hi_prio_busy, new_stage);
@@ -5401,7 +5498,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	nf_sqm_refresh_hi_busy(sqm, fast_attack);
 +}
 +
-+static __maybe_unused inline bool nf_sqm_ds_bt_plcr_active(const struct nf_sqm_net *sqm,
++static inline bool nf_sqm_ds_bt_plcr_active(const struct nf_sqm_net *sqm,
 +					    u8 mode)
 +{
 +	return mode == NF_SQM_DS_POLICE ||
@@ -5409,13 +5506,12 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		READ_ONCE(sqm->hi_prio_busy) >= NF_SQM_HI_LIGHT);
 +}
 +
-+static __maybe_unused inline bool nf_sqm_ds_bulk_plcr_active(const struct nf_sqm_net *sqm,
++static inline bool nf_sqm_ds_bulk_plcr_active(const struct nf_sqm_net *sqm,
 +					      u8 mode)
 +{
-+	/* In auto mode, Q6 relies on work-conserving hardware DWRR without hard-drop PLCR oscillation */
-+	if (mode != NF_SQM_DS_POLICE)
-+		return false;
-+	return READ_ONCE(sqm->hi_prio_busy) >= NF_SQM_HI_LIGHT;
++	return mode == NF_SQM_DS_POLICE ||
++	       (mode == NF_SQM_DS_AUTO &&
++		READ_ONCE(sqm->hi_prio_busy) >= NF_SQM_HI_HEAVY);
 +}
 +
 +void nf_flow_sqm_stamp_skb(struct flow_offload *flow, int dir,
@@ -5463,7 +5559,9 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	q = nf_sqm_flow_queue(sqm, flow, NULL, NULL);
 +	atomic64_add(pkts, &sqm->qstats[q].pkts);
 +	atomic64_add(bytes, &sqm->qstats[q].bytes);
-+	if (READ_ONCE(sqm->mac_rules_count) > 0)
++	if (nf_sqm_split_active(sqm))
++		nf_sqm_note_hi_traffic(sqm, q, pkts, bytes);
++	else if (READ_ONCE(sqm->mac_rules_count) > 0)
 +		nf_sqm_refresh_hi_busy(sqm, false);
 +
 +	if (dir >= 0 && dir < FLOW_OFFLOAD_DIR_MAX) {
@@ -5493,7 +5591,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		return;
 +	atomic64_add(pkts, &sqm->qstats[queue & 7U].pkts);
 +	atomic64_add(bytes, &sqm->qstats[queue & 7U].bytes);
-+	nf_sqm_note_hi_traffic(sqm, queue & 7U, pkts, bytes);
++	if (nf_sqm_split_active(sqm))
++		nf_sqm_note_hi_traffic(sqm, queue & 7U, pkts, bytes);
 +}
 +
 +/*
@@ -5671,7 +5770,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	u8 q = 0, flags = 0, ds_act = 0;
 +	u16 meta = 0, cap_id, cap_cookie;
 +	u32 gen, wash_bits = 0, cap_bits = 0;
-+	bool sq_en;
++	bool sq_en, split_en, mark_ok = false, mark_explicit = false;
++	u8 pkts = 0U;
 +
 +	if (unlikely(!net || !flow))
 +		return 0;
@@ -5696,23 +5796,55 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		}
 +	}
 +
-+	(void)ds_act;
-+	(void)meta;
-+	if (nf_sqm_split_active(sqm) && flow->ct) {
++	split_en = nf_sqm_split_active(sqm);
++	if (flow->ct) {
 +		u32 raw_mark = READ_ONCE(flow->ct->mark);
-+		u8 pkts = 0U;
 +
-+		wash_bits |= BIT(22);
 +		if (raw_mark != NF_SQM_MARK_L7_DROP &&
-+		    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta) &&
-+		    nf_sqm_mark_is_explicit(raw_mark, flags))
++		    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta)) {
++			mark_ok = true;
++			mark_explicit = nf_sqm_mark_is_explicit(raw_mark, flags);
++		}
++	}
++	if (sq_en &&
++	    (READ_ONCE(sqm->wash_dscp_up) || READ_ONCE(sqm->wash_dscp_down)) &&
++	    (!mark_ok ||
++	     (!(meta & NF_SQM_FIN_ECT) && !(flags & NF_SQM_F_EXEMPT))))
++		wash_bits |= BIT(21);
++
++	if (split_en) {
++		wash_bits |= BIT(22);
++		if (mark_explicit) {
 +			wash_bits |= BIT(23);
-+		else
++			if (!(flags & NF_SQM_F_EXEMPT)) {
++				u8 ds_mode = READ_ONCE(sqm->ds_bt_mode);
++				bool is_bt = ((flags & NF_SQM_F_BT) != 0U ||
++					      q == 7U);
++				bool is_bulk = !is_bt &&
++					       (((meta & NF_SQM_FIN_BULK) != 0U) ||
++						q == 6U);
++
++				if (ds_mode == NF_SQM_DS_SOFTWARE && is_bt)
++					ds_act = 3U;
++				else if (is_bt &&
++					 nf_sqm_ds_bt_plcr_active(sqm, ds_mode) &&
++					 READ_ONCE(sqm->ds_bt_rate_bytes_ps) > 0)
++					ds_act = 1U;
++				else if (is_bulk &&
++					 nf_sqm_ds_bulk_plcr_active(sqm, ds_mode) &&
++					 READ_ONCE(sqm->ds_bulk_rate_bytes_ps) > 0)
++					ds_act = 2U;
++			}
++		} else {
 +			q = 0U;
++		}
++	} else {
++		q = 0U;
 +	}
 +	gen = READ_ONCE(sqm->policy_gen) & 0x3fU;
 +
-+	return BIT(31) | (gen << 25) | wash_bits | cap_bits | (q & 7U);
++	return BIT(31) | (gen << 25) | wash_bits | cap_bits |
++	       (((u32)(ds_act & 0x3U)) << 4) | (q & 7U);
 +}
 +
 +bool nf_flow_sqm_should_teardown(struct net *net, struct flow_offload *flow)
@@ -5991,8 +6123,20 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +		}
 +	}
 +
-+	(void)flags;
-+	(void)dir;
++	if (nf_sqm_split_active(sqm) &&
++	    READ_ONCE(sqm->ds_bt_mode) == NF_SQM_DS_SOFTWARE && flow->ct) {
++		u32 raw_mark = READ_ONCE(flow->ct->mark);
++		u8 q = 0, pkts = 0;
++		u16 meta = 0;
++
++		if (raw_mark != NF_SQM_MARK_L7_DROP &&
++		    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta) &&
++		    nf_sqm_mark_is_explicit(raw_mark, flags) &&
++		    !(flags & NF_SQM_F_EXEMPT) &&
++		    ((flags & NF_SQM_F_BT) || q == 7U))
++			return nf_sqm_tuple_egress_is_wan(net, sqm, flow, dir);
++	}
++
 +	return true;
 +}
 +
@@ -6002,7 +6146,8 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +{
 +	struct nf_sqm_net *sqm;
 +	struct flow_action_entry *act;
-+	bool split_en, egress_wan;
++	bool sq_en, split_en, egress_wan, want_wash;
++	bool mark_ok = false, mark_explicit = false, cap_policed = false;
 +	u8 q = 0, flags = 0, pkts = 0;
 +	u16 meta = 0, cap_id, cap_cookie;
 +
@@ -6013,35 +6158,74 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	if (!sqm)
 +		return 0;
 +
++	sq_en = READ_ONCE(sqm->enabled) != 0;
 +	split_en = nf_sqm_split_active(sqm);
 +	cap_id = READ_ONCE(flow->sqm_cap_id);
 +	cap_cookie = READ_ONCE(flow->sqm_cap_cookie);
-+	if (!split_en && !cap_id)
++	egress_wan = nf_sqm_tuple_egress_is_wan(net, sqm, flow, dir);
++	want_wash = sq_en && (egress_wan ? READ_ONCE(sqm->wash_dscp_up) :
++					   READ_ONCE(sqm->wash_dscp_down));
++	if (!split_en && !cap_id && !want_wash)
 +		return 0;
 +
-+	egress_wan = nf_sqm_tuple_egress_is_wan(net, sqm, flow, dir);
-+
-+	/*
-+	 * Emit FLOW_ACTION_PRIORITY strictly when SQM is active AND OAF rules
-+	 * are loaded (split_en) AND the flow matched an explicit OAF/MAC/UCI
-+	 * rule. Unmatched flows omit FLOW_ACTION_PRIORITY so fnoffload hashes
-+	 * them across the isoweight default_qmask pool.
-+	 */
-+	if (split_en && flow->ct) {
++	if (flow->ct) {
 +		u32 raw_mark = READ_ONCE(flow->ct->mark);
 +
 +		if (raw_mark != NF_SQM_MARK_L7_DROP &&
-+		    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta) &&
-+		    nf_sqm_mark_is_explicit(raw_mark, flags)) {
++		    nf_sqm_decode_mark(raw_mark, &q, &flags, &pkts, &meta)) {
++			mark_ok = true;
++			mark_explicit = nf_sqm_mark_is_explicit(raw_mark, flags);
++		}
++	}
++
++	/*
++	 * Emit FLOW_ACTION_PRIORITY strictly when SQM is active AND OAF rules
++	 * are loaded (split_en) AND the flow matched an explicit OAF/MAC/DSCP
++	 * rule. Unmatched flows omit FLOW_ACTION_PRIORITY so fnoffload hashes
++	 * them across the isoweight default_qmask pool.
++	 */
++	if (split_en && mark_explicit) {
++		if (flow_rule->rule->action.num_entries >=
++		    NF_SQM_RULE_ACT_LIMIT)
++			return -E2BIG;
++		act = &flow_rule->rule->action.entries[
++			flow_rule->rule->action.num_entries++];
++		memset(act, 0, sizeof(*act));
++		act->id = FLOW_ACTION_PRIORITY;
++		act->hw_stats = FLOW_ACTION_HW_STATS_ANY;
++		act->priority = q & 7U;
++	}
++
++	/*
++	 * Native NPU hardware DSCP wash (zeroing full 8-bit ToS/TC via
++	 * FLOW_ACTION_MANGLE -> NPPT fast[22]). Skip ECN-capable and
++	 * whitelisted flows so ECN markings are never clobbered.
++	 */
++	if (want_wash &&
++	    (!mark_ok ||
++	     (!(meta & NF_SQM_FIN_ECT) && !(flags & NF_SQM_F_EXEMPT)))) {
++		u8 l3proto = flow->tuplehash[dir].tuple.l3proto;
++
++		if (l3proto == NFPROTO_IPV4 || l3proto == NFPROTO_IPV6) {
 +			if (flow_rule->rule->action.num_entries >=
 +			    NF_SQM_RULE_ACT_LIMIT)
 +				return -E2BIG;
 +			act = &flow_rule->rule->action.entries[
 +				flow_rule->rule->action.num_entries++];
 +			memset(act, 0, sizeof(*act));
-+			act->id = FLOW_ACTION_PRIORITY;
++			act->id = FLOW_ACTION_MANGLE;
 +			act->hw_stats = FLOW_ACTION_HW_STATS_ANY;
-+			act->priority = q & 7U;
++			if (l3proto == NFPROTO_IPV4) {
++				act->mangle.htype = FLOW_ACT_MANGLE_HDR_TYPE_IP4;
++				act->mangle.offset = 0;
++				act->mangle.mask = ~htonl(0x00ff0000U);
++				act->mangle.val = 0U;
++			} else {
++				act->mangle.htype = FLOW_ACT_MANGLE_HDR_TYPE_IP6;
++				act->mangle.offset = 0;
++				act->mangle.mask = ~htonl(0x0ff00000U);
++				act->mangle.val = 0U;
++			}
 +		}
 +	}
 +
@@ -6076,6 +6260,51 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +			act->hw_index = 0x53520000U | (cap_gen << 11) |
 +					((slot & 0x3ffU) << 1) | dir_bit;
 +			act->police.rate_bytes_ps = cap_rate;
++			act->police.burst = (u32)burst;
++			act->police.exceed.act_id = FLOW_ACTION_DROP;
++			act->police.notexceed.act_id = FLOW_ACTION_PIPE;
++			cap_policed = true;
++		}
++	}
++
++	/*
++	 * Pure OAF-driven shared downstream PLCR-4K policing for explicit Q7
++	 * (@bt/@q7) and Q6 (@bulk/@q6) flows when queue splitting is active.
++	 */
++	if (!cap_policed && split_en && mark_explicit && !egress_wan &&
++	    !(flags & NF_SQM_F_EXEMPT)) {
++		u8 ds_mode = READ_ONCE(sqm->ds_bt_mode);
++		u64 ds_rate = 0;
++		u32 bucket_id = 0;
++		bool is_bt = ((flags & NF_SQM_F_BT) != 0U || q == 7U);
++		bool is_bulk = !is_bt &&
++			       (((meta & NF_SQM_FIN_BULK) != 0U) || q == 6U);
++
++		if (is_bt && nf_sqm_ds_bt_plcr_active(sqm, ds_mode)) {
++			ds_rate = READ_ONCE(sqm->ds_bt_rate_bytes_ps);
++			bucket_id = 1U;
++		} else if (is_bulk &&
++			   nf_sqm_ds_bulk_plcr_active(sqm, ds_mode)) {
++			ds_rate = READ_ONCE(sqm->ds_bulk_rate_bytes_ps);
++			bucket_id = 2U;
++		}
++
++		if (ds_rate > 0 && bucket_id) {
++			u64 burst = clamp_t(u64, ds_rate >> 4,
++					    32768ULL, 4194304ULL);
++			u32 pgen = READ_ONCE(sqm->plcr_gen) & 0x3fffU;
++
++			if (flow_rule->rule->action.num_entries >=
++			    NF_SQM_RULE_ACT_LIMIT)
++				return -E2BIG;
++			act = &flow_rule->rule->action.entries[
++				flow_rule->rule->action.num_entries++];
++			memset(act, 0, sizeof(*act));
++			act->id = FLOW_ACTION_POLICE;
++			act->hw_stats = FLOW_ACTION_HW_STATS_ANY;
++			act->hw_index = 0x53510000U | (pgen << 2) |
++					(bucket_id & 0x3U);
++			act->police.rate_bytes_ps = ds_rate;
 +			act->police.burst = (u32)burst;
 +			act->police.exceed.act_id = FLOW_ACTION_DROP;
 +			act->police.notexceed.act_id = FLOW_ACTION_PIPE;
@@ -8607,7 +8836,7 @@ Subject: [PATCH] netfilter: flowtable: smart SQM classification, BT learning and
 +	sqm->ds_bt_rate_bytes_ps = 0;
 +	sqm->ds_bulk_rate_bytes_ps = 0;
 +	sqm->port_ttl_sec = 600;
-+	sqm->trust_dscp = 1;
++	sqm->trust_dscp = 0;
 +	sqm->wash_dscp_up = 0;
 +	sqm->wash_dscp_down = 0;
 +	sqm->udp_game_max_pps = 450;

@@ -23,8 +23,10 @@
  *                0x01700000..0x02700000  kernel         16 MiB (bare FIT at OEM kernel1 start)
  *                0x02700000..0x0ff00000  ubi           216 MiB (linux,ubi: rootfs + rootfs_data)
  *                0x0ff00000..0x10000000  bbt_reserved    1 MiB (RO, excluded by OEM plugin_data)
- *  - Ethernet: 1x 2.5GbE Realtek RTL8221B / RTL8226B (C45 @ MDIO0 PHY 1 -> XMAC0/XPCS0,
- *              rlt8226b.ko .data+0x4 = 0x01, hardware reset on gpio0.8 -> lan1)
+ *  - Ethernet: 1x 2.5GbE at MDIO0 PHY 1 -> XMAC0/XPCS0 (hardware reset on gpio0.8
+ *              -> lan1): Realtek RTL8221B/RTL8226B (C45, OEM rlt8226b.ko
+ *              .data+0x4 = 0x01) or ZTE ZX279051 (alternate BOM, MMD 7.2 =
+ *              0x84b9, auto-detected by C45 fallback in phy_device.c).
  *              3x 1GbE internal GE PHYs 0xb..0xd (@ MDIO0 -> SMAC1..3 -> lan2..lan4)
  *  - Upstream PON: Multi-protocol (XG-PON / GPON / XGS-PON / 1G-EPON / 10G-EPON) &
  *              multi-BOSA adaptive optical interface on SoC I2C1 pads p0-8/p0-9
@@ -41,19 +43,58 @@
  *              * MediaTek MT7916 Wi-Fi 6: factory 192 KiB caldata in "wlan"
  *                is preserved read-only, PCIe0/PCIe1 RC & 32 MiB WOE offload
  *                window (0x93000000) are enabled for mtkfeeds mtwifi.
- *              * Front-panel LEDs / buttons: OEM encrypted kernel holds the
- *                vid=63 GPIO table; left undescribed to avoid colliding with
- *                pon_i2c (gpio0.9/0.10) or BOSA txp (gpio2.2) until probed on
- *                unlocked hardware.
+ *              * Front-panel status LEDs / buttons: LAN1..LAN4 socket LEDs are
+ *                verified on gpio4.2..gpio4.5 (active-low); PON/LOS/WLAN lamps
+ *                are not wired on this GPIO bank and remain untouched.
  */
 /dts-v1/;
 
+#include <dt-bindings/leds/common.h>
 #include "zx279133-xgpon-onu.dtsi"
 
 / {
 	model = "ZTE ZXHN F7615UV3b";
 	compatible = "zte,f7615uv3b", "zte,zxhn-f7615uv3b", "zte,f7615uv3",
 		     "zte,zx279133";
+
+	/*
+	 * Front-panel Ethernet socket LEDs (verified on hardware, PR #123).
+	 * Plain SoC GPIOs on bank 4 wired active-low (gpio4.2..gpio4.5 ->
+	 * LAN1..LAN4); bound automatically to lan1..lan4 by /etc/board.d/01_leds.
+	 * PON, LOS and WLAN lamps are not reachable on this bank and retain
+	 * their power-on state.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led-lan1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan1";
+			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan2 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan2";
+			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan3";
+			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		led-lan4 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lan4";
+			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
 
 	reserved-memory {
 		/*
@@ -122,15 +163,16 @@
 
 &mdio0 {
 	/*
-	 * Realtek RTL8221B / RTL8226B 2.5GbE PHY at MDIO0 C45 address 1
-	 * (rlt8226b.ko .data+0x4 = 1), with bus-level active-low hardware
-	 * reset on gpio0.8 (p0-7) matching OEM rlt8226b.ko reset timing.
+	 * 2.5GbE PHY at MDIO0 address 1 with bus-level active-low hardware
+	 * reset on gpio0.8 (p0-7). Realtek RTL8221B/RTL8226B probes natively
+	 * via Clause 45; alternate ZTE ZX279051 BOM batches (MMD 7.2 = 0x84b9)
+	 * are auto-detected by the C45 fallback in phy_device.c.
 	 */
 	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;
 	reset-post-delay-us = <300000>;
 
-	rtl8221b: ethernet-phy@1 {
+	phy_25g: ethernet-phy@1 {
 		compatible = "ethernet-phy-ieee802.3-c45";
 		reg = <0x1>;
 	};
@@ -142,7 +184,7 @@
 
 &nppt {
 	label = "lan1";
-	phy-handle = <&rtl8221b>;
+	phy-handle = <&phy_25g>;
 };
 
 &direct_ge_ports {

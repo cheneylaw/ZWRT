@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sqm-npu-policy
-PKG_RELEASE:=30
+PKG_RELEASE:=31
 PKG_FILE_DEPENDS:=$(CURDIR)/files $(CURDIR)/src
 PKG_LICENSE:=GPL-2.0-only
 
@@ -26,6 +26,7 @@ endef
 
 define Package/sqm-npu-policy/conffiles
 /etc/config/sqm-npu
+/etc/sqm-npu/oaf.db
 /etc/sqm-npu/custom_oaf.cfg
 /etc/sqm-npu/history
 endef

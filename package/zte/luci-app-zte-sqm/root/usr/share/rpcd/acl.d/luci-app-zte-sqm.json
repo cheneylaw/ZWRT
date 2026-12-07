@@ -60,7 +60,8 @@
 		},
 		"write": {
 			"cgi-io": [
-				"exec"
+				"exec",
+				"upload"
 			],
 			"ubus": {
 				"file": [
@@ -83,6 +84,9 @@
 					"write"
 				],
 				"/etc/sqm-npu/oaf.db": [
+					"write"
+				],
+				"/tmp/sqm-npu-oaf.db.upload": [
 					"write"
 				],
 				"/etc/init.d/sqm-npu": [
