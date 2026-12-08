@@ -1110,6 +1110,7 @@ enum calib_target_kind {
 struct calib_target {
 	enum calib_target_kind kind;
 	int mnt_idx;
+	bool used_fallback;
 	char src_path[512];
 };
 
@@ -1299,6 +1300,7 @@ static bool find_bin_in_mounts(const struct calib_mount *mounts, size_t nmnts,
 					out->src_path, sizeof(out->src_path))) {
 			out->kind = CALIB_TARGET_BIN;
 			out->mnt_idx = (int)m;
+			out->used_fallback = false;
 			return true;
 		}
 	}
@@ -1308,15 +1310,35 @@ static bool find_bin_in_mounts(const struct calib_mount *mounts, size_t nmnts,
 					out->src_path, sizeof(out->src_path))) {
 			out->kind = CALIB_TARGET_BIN;
 			out->mnt_idx = (int)m;
+			out->used_fallback = true;
 			return true;
 		}
 	}
 	return false;
 }
 
+static const char *format_calib_source_display(const char *src_path,
+					       const char *mnt_dir)
+{
+	if (!src_path || !*src_path)
+		return "none";
+	if (mnt_dir && strncmp(mnt_dir, "/tmp/.zte-pon-calib-mnt-", 24) == 0) {
+		size_t mlen = strlen(mnt_dir);
+
+		if (strncmp(src_path, mnt_dir, mlen) == 0) {
+			if (src_path[mlen] == '/' && src_path[mlen + 1] != '\0')
+				return src_path + mlen + 1;
+			if (src_path[mlen] == '\0')
+				return "mtd-root";
+		}
+	}
+	return src_path;
+}
+
 static void write_calib_state_file(const char *status, const char *chip,
 				   const char *fmt, const char *part_idx,
 				   const char *part_name, const char *src_path,
+				   const char *req_mode, bool mode_fallback,
 				   int bus, uint32_t wrote,
 				   const uint8_t apd_head[4],
 				   const uint8_t a2_60[10],
@@ -1329,6 +1351,7 @@ static void write_calib_state_file(const char *status, const char *chip,
 	snprintf(body, sizeof(body),
 		 "calib_status=%s\ncalib_chip=%s\ncalib_format=%s\n"
 		 "calib_part=%s\ncalib_part_name=%s\ncalib_source=%s\n"
+		 "calib_requested_mode=%s\ncalib_mode_fallback=%u\n"
 		 "calib_bus=%d\ncalib_bytes=%u\n"
 		 "apd_lut_head=0x%02x 0x%02x 0x%02x 0x%02x\n"
 		 "calib_a2_60=0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
@@ -1336,6 +1359,8 @@ static void write_calib_state_file(const char *status, const char *chip,
 		 part_idx && *part_idx ? part_idx : "none",
 		 part_name && *part_name ? part_name : "none",
 		 src_path && *src_path ? src_path : "none",
+		 req_mode && *req_mode ? req_mode : "gpon",
+		 mode_fallback ? 1U : 0U,
 		 bus, (unsigned int)wrote,
 		 apd_head[0], apd_head[1], apd_head[2], apd_head[3],
 		 a2_60[0], a2_60[1], a2_60[2], a2_60[3], a2_60[4],
@@ -1474,6 +1499,8 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	int exit_rc = 0;
 	uint8_t apd_head[4] = { 0 }, a2_60[10] = { 0 };
 	uint32_t wrote = 0;
+	bool want_epon = detect_want_epon_mode();
+	const char *req_mode = want_epon ? "epon" : "gpon";
 
 	if (nmnts == 0) {
 		int live_chip_sel = -1, live_mcu_mode = -1;
@@ -1489,14 +1516,15 @@ int zte_pon_calibrate_main(int argc, char **argv)
 			write_calib_state_file("already_calibrated",
 					       chip_name_from_sel(live_chip_sel),
 					       "eeprom", "none", "none",
-					       "i2c-eeprom", bus, 0,
-					       apd_head, a2_60, true);
+					       "i2c-eeprom", req_mode, false,
+					       bus, 0, apd_head, a2_60, true);
 			goto out_cleanup;
 		}
 		fprintf(stderr, "zte-pon-calibrate: no valid JFFS2 calibration MTD partition available\n");
 		write_calib_state_file("missing",
 				       chip_name_from_sel(live_chip_sel),
 				       "none", "missing", "missing", "none",
+				       req_mode, false,
 				       bus, 0, apd_head, a2_60, false);
 		exit_rc = 1;
 		goto out_cleanup;
@@ -1528,7 +1556,10 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		int cm = cfg.cfg_mnt_idx >= 0 ? cfg.cfg_mnt_idx : 0;
 		write_calib_state_file("already_calibrated", eeprom_chip, "eeprom",
 				       mounts[cm].part_idx, mounts[cm].part_name,
-				       cfg.cfg_path[0] ? cfg.cfg_path : mounts[cm].dir,
+				       format_calib_source_display(
+					       cfg.cfg_path[0] ? cfg.cfg_path : mounts[cm].dir,
+					       mounts[cm].dir),
+				       req_mode, false,
 				       bus, 0, apd_head, a2_60, true);
 		goto out_cleanup;
 	}
@@ -1544,7 +1575,6 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	bool live_probed = false;
 	int eff_chip_sel = cfg.chip_sel;
 
-	bool want_epon = detect_want_epon_mode();
 	struct calib_target tgt;
 	memset(&tgt, 0, sizeof(tgt));
 	tgt.mnt_idx = -1;
@@ -1591,6 +1621,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 					       chip_name_from_sel(live_chip_sel),
 					       "eeprom", mounts[0].part_idx,
 					       mounts[0].part_name, "i2c-eeprom",
+					       req_mode, false,
 					       bus, 0, apd_head, a2_60, true);
 			goto out_cleanup;
 		}
@@ -1600,12 +1631,14 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		write_calib_state_file("missing",
 				       chip_name_from_sel(eff_chip_sel >= 0 ? eff_chip_sel : live_chip_sel),
 				       "none", mounts[0].part_idx, mounts[0].part_name,
-				       mounts[0].dir, bus, 0, apd_head, a2_60, false);
+				       format_calib_source_display(mounts[0].dir, mounts[0].dir),
+				       req_mode, false, bus, 0, apd_head, a2_60, false);
 		exit_rc = 1;
 		goto out_cleanup;
 	}
 
 	const struct calib_mount *src_mnt = &mounts[tgt.mnt_idx];
+	const char *src_disp = format_calib_source_display(tgt.src_path, src_mnt->dir);
 
 	/* 4. Binary 1028B / 1024B path (F7005MV3 GN28L96 / G7615 GN28L95) */
 	if (tgt.kind == CALIB_TARGET_BIN) {
@@ -1618,7 +1651,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 				 (bres.already_calibrated ? "already_calibrated" : "applied");
 		write_calib_state_file(st, chip, "bin",
 				       src_mnt->part_idx, src_mnt->part_name,
-				       tgt.src_path, bus,
+				       src_disp, req_mode, tgt.used_fallback, bus,
 				       exit_rc == 0 ? bres.wrote : 0U,
 				       bres.apd_head, bres.a2_60, false);
 		goto out_cleanup;
@@ -1631,7 +1664,8 @@ int zte_pon_calibrate_main(int argc, char **argv)
 			bus, strerror(-fd));
 		write_calib_state_file("i2c_unavailable", "unknown", "none",
 				       src_mnt->part_idx, src_mnt->part_name,
-				       tgt.src_path, bus, 0, apd_head, a2_60, false);
+				       src_disp, req_mode, false,
+				       bus, 0, apd_head, a2_60, false);
 		exit_rc = 1;
 		goto out_cleanup;
 	}
@@ -1668,19 +1702,22 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	if (prc == 1) {
 		write_calib_state_file("already_calibrated", chip_used, fmt_used,
 				       src_mnt->part_idx, src_mnt->part_name,
-				       tgt.src_path, bus, wrote, apd_head, a2_60, true);
+				       src_disp, req_mode, false,
+				       bus, wrote, apd_head, a2_60, true);
 		exit_rc = 0;
 	} else if (prc == 0 && wrote > 0U) {
 		write_calib_state_file("applied", chip_used, fmt_used,
 				       src_mnt->part_idx, src_mnt->part_name,
-				       tgt.src_path, bus, wrote, apd_head, a2_60, true);
+				       src_disp, req_mode, false,
+				       bus, wrote, apd_head, a2_60, true);
 		exit_rc = 0;
 	} else {
 		fprintf(stderr, "zte-pon-calibrate: %s calibration failed (rc=%d, wrote=%u)\n",
 			chip_used, prc, (unsigned int)wrote);
 		write_calib_state_file("failed", chip_used, fmt_used,
 				       src_mnt->part_idx, src_mnt->part_name,
-				       tgt.src_path, bus, wrote, apd_head, a2_60, false);
+				       src_disp, req_mode, false,
+				       bus, wrote, apd_head, a2_60, false);
 		exit_rc = 1;
 	}
 

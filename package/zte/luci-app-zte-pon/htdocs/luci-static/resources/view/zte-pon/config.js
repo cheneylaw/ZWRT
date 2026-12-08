@@ -472,6 +472,17 @@ return view.extend({
 		o.default = 'ctc';
 		o.rmempty = true;
 
+		o = s.taboption('identity', form.ListValue, 'epon_auth_mode', _('EPON Authentication Mode'),
+			_('Controls CTC Extended OAM 0x05 authentication. Auto sends LOID when set or declines with NAK when empty; MAC-only keeps CTC Churning/VLAN active while skipping LOID auth and 60s silence.'));
+		o.depends('mode', 'epon');
+		o.depends('mode', '10gepon_asym');
+		o.depends('mode', '10gepon_sym');
+		o.value('auto', _('Auto (LOID if configured, else MAC NAK)'));
+		o.value('loid', _('CTC LOID + Password'));
+		o.value('mac', _('MAC-only (skip CTC LOID & 60s silence)'));
+		o.default = 'auto';
+		o.rmempty = true;
+
 		o = s.taboption('identity', form.Value, 'ctc_oui', _('EPON Extended OAM OUI'),
 			_('3-byte Organizationally Unique Identifier in hex (e.g. 111111 for CTC).'));
 		o.depends('mode', 'epon');

@@ -528,8 +528,25 @@ return view.extend({
 		var calibTone = (opt.calib_status === 'applied' || opt.calib_status === 'already_calibrated')
 			? 'ok'
 			: (opt.calib_status === 'partition_present' || opt.calib_busy ? 'warn' : 'err');
+		var calibSrc = (opt.calib_source && opt.calib_source !== 'none') ? opt.calib_source : '';
+		var calibFallback = !!opt.calib_mode_fallback;
 
-		return E('section', { 'class': 'zpon-card' }, [
+		var bosaItems = [
+			E('span', {}, [_('Chip: '), E('strong', {}, opt.chip || 'GN28L97')]),
+			E('span', {}, [_('I2C Bus: '), E('strong', {}, opt.i2c_bus !== undefined ? String(opt.i2c_bus) : '-')]),
+			E('span', {}, [_('Partition: '), E('strong', {}, opt.calib_partition || '-')]),
+			E('span', {}, [_('Calib Bytes: '), E('strong', {}, opt.calib_bytes !== undefined ? String(opt.calib_bytes) : '-')]),
+			E('span', {}, [_('A2 Status: '), E('strong', {}, (opt.a2_status || '-') + (opt.a2_page ? ' (' + opt.a2_page + ')' : ''))]),
+			E('span', {}, [_('APD LUT: '), E('strong', {}, opt.apd_lut_head || '-')])
+		];
+		if (calibSrc) {
+			bosaItems.push(E('span', {}, [
+				_('Calib File: '),
+				E('strong', {}, calibSrc + (calibFallback ? ' (' + _('cross-mode fallback') + ')' : ''))
+			]));
+		}
+
+		var cardChildren = [
 			E('div', { 'class': 'zpon-card-header' }, [
 				E('div', {}, [
 					E('h3', { 'class': 'zpon-card-title' }, _('Optical Transceiver Telemetry (SFF-8472 DDM)')),
@@ -544,15 +561,14 @@ return view.extend({
 				api.renderDdmGauge('temp', opt.temp_c),
 				api.renderDdmGauge('vcc', opt.vcc_v)
 			]),
-			E('div', { 'class': 'zpon-bosa-strip' }, [
-				E('span', {}, [_('Chip: '), E('strong', {}, opt.chip || 'GN28L97')]),
-				E('span', {}, [_('I2C Bus: '), E('strong', {}, opt.i2c_bus !== undefined ? String(opt.i2c_bus) : '-')]),
-				E('span', {}, [_('Partition: '), E('strong', {}, opt.calib_partition || '-')]),
-				E('span', {}, [_('Calib Bytes: '), E('strong', {}, opt.calib_bytes !== undefined ? String(opt.calib_bytes) : '-')]),
-				E('span', {}, [_('A2 Status: '), E('strong', {}, (opt.a2_status || '-') + (opt.a2_page ? ' (' + opt.a2_page + ')' : ''))]),
-				E('span', {}, [_('APD LUT: '), E('strong', {}, opt.apd_lut_head || '-')])
-			])
-		]);
+			E('div', { 'class': 'zpon-bosa-strip' }, bosaItems)
+		];
+		if (calibFallback && calibSrc) {
+			cardChildren.push(E('div', { 'class': 'zpon-card-sub', 'style': 'margin-top:8px;' },
+				_('Single-mode XG-PON BOSA detected: using factory %s for shared 1270 nm / 1577 nm optics (expected; do not replace with another unit\'s epon.bin).').format(calibSrc)));
+		}
+
+		return E('section', { 'class': 'zpon-card' }, cardChildren);
 	},
 
 	buildTelemetryGrid: function(st) {

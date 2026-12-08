@@ -107,6 +107,7 @@ if [ -f /etc/config/network ]; then
 	if [ -n "$legacy_mac" ]; then
 		pon_dev="$(find_pon_netdev)"
 		norm_mac="$(normalize_mac_colon "$legacy_mac" 2>/dev/null || true)"
+		migrated=0
 		if [ -n "$norm_mac" ] && is_valid_unicast_mac "$norm_mac"; then
 			pon_sec=""
 			pon_cur=""
@@ -118,27 +119,34 @@ if [ -f /etc/config/network ]; then
 			done
 			if [ -z "$pon_sec" ]; then
 				new_sec="$(uci -q add network device)"
-				if [ -n "$new_sec" ]; then
-					uci -q set "network.$new_sec.name=$pon_dev"
-					uci -q set "network.$new_sec.macaddr=$norm_mac"
+				if [ -n "$new_sec" ] &&
+				   uci -q set "network.$new_sec.name=$pon_dev" &&
+				   uci -q set "network.$new_sec.macaddr=$norm_mac"; then
 					net_dirty=1
+					migrated=1
 				fi
 			elif [ -z "$pon_cur" ]; then
-				uci -q set "$pon_sec.macaddr=$norm_mac"
-				net_dirty=1
+				if uci -q set "$pon_sec.macaddr=$norm_mac"; then
+					net_dirty=1
+					migrated=1
+				fi
+			else
+				migrated=1
 			fi
 		fi
 
-		for psec in main omci oam line0 line0_omci line0_oam; do
-			if [ -n "$(uci -q get "pon.$psec.macaddr" 2>/dev/null || true)" ]; then
-				uci -q delete "pon.$psec.macaddr"
-				pon_dirty=1
-			fi
-			if [ -n "$(uci -q get "pon.$psec.pon_mac" 2>/dev/null || true)" ]; then
-				uci -q delete "pon.$psec.pon_mac"
-				pon_dirty=1
-			fi
-		done
+		if [ "$migrated" -eq 1 ]; then
+			for psec in main omci oam line0 line0_omci line0_oam; do
+				if [ -n "$(uci -q get "pon.$psec.macaddr" 2>/dev/null || true)" ]; then
+					uci -q delete "pon.$psec.macaddr"
+					pon_dirty=1
+				fi
+				if [ -n "$(uci -q get "pon.$psec.pon_mac" 2>/dev/null || true)" ]; then
+					uci -q delete "pon.$psec.pon_mac"
+					pon_dirty=1
+				fi
+			done
+		fi
 	fi
 fi
 

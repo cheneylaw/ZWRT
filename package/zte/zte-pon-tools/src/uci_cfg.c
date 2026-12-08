@@ -1989,6 +1989,14 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 	} else if ((!strcmp(key, "oam_operator") || !strcmp(key, "operator") ||
 		    !strcmp(key, "profile") || !strcmp(key, "oam_profile")) && *val) {
 		snprintf(cfg->oam_profile, sizeof(cfg->oam_profile), "%s", val);
+	} else if ((!strcmp(key, "epon_auth_mode") || !strcmp(key, "auth_mode")) && *val) {
+		if (!strcasecmp(val, "mac") || !strcasecmp(val, "mac_only") ||
+		    !strcasecmp(val, "mac-only") || !strcasecmp(val, "none"))
+			snprintf(cfg->epon_auth_mode, sizeof(cfg->epon_auth_mode), "mac");
+		else if (!strcasecmp(val, "loid"))
+			snprintf(cfg->epon_auth_mode, sizeof(cfg->epon_auth_mode), "loid");
+		else
+			snprintf(cfg->epon_auth_mode, sizeof(cfg->epon_auth_mode), "auto");
 	} else if (!strcmp(key, "ctc_oui") && *val) {
 		zte_hex_to_bytes(val, cfg->ctc_oui, 3);
 	} else if (!strcmp(key, "ge_ports") && *val) {
@@ -2319,6 +2327,7 @@ int zte_load_uci_cfg(const char *pon_cfg_path, const char *legacy_zte_cfg_path,
 	else
 		snprintf(out->netdev, sizeof(out->netdev), "pon");
 	snprintf(out->oam_profile, sizeof(out->oam_profile), "ctc");
+	snprintf(out->epon_auth_mode, sizeof(out->epon_auth_mode), "auto");
 	snprintf(out->operator_id, sizeof(out->operator_id), "CTC");
 	snprintf(out->sw_ver_a, sizeof(out->sw_ver_a), "V6.0.10P1N1");
 	snprintf(out->sw_ver_b, sizeof(out->sw_ver_b), "V6.0.10P1N1");

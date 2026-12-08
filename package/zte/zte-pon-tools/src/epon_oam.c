@@ -460,11 +460,29 @@ static void oam_add_flow(struct zte_pond_ctx *ctx, uint16_t u_vid,
 	ctx->vlan_rule_count++;
 }
 
+static bool epon_auth_is_mac_only(const struct zte_pond_ctx *ctx)
+{
+	return ctx && strcmp(ctx->cfg.epon_auth_mode, "mac") == 0;
+}
+
+static bool epon_auth_skip_loid(const struct zte_pond_ctx *ctx)
+{
+	if (!ctx)
+		return false;
+	if (strcmp(ctx->cfg.epon_auth_mode, "mac") == 0)
+		return true;
+	if (strcmp(ctx->cfg.epon_auth_mode, "loid") == 0)
+		return false;
+	/* "auto": decline LOID request when no LOID is configured (MAC-only line) */
+	return ctx->cfg.loid[0] == '\0';
+}
+
 static void epon_maybe_mark_service_ready(struct zte_pond_ctx *ctx,
 					  const char *reason)
 {
 	if (!ctx || ctx->service_ready || !ctx->oam_discovery_complete ||
-	    ctx->auth_status == 0)
+	    ctx->auth_status == 0 ||
+	    (ctx->auth_status >= 2 && !epon_auth_is_mac_only(ctx)))
 		return;
 	ctx->service_ready = true;
 	ctx->datapath_dirty = true;
@@ -555,16 +573,35 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 		memcpy(&resp[0], p, 3U);
 		resp[3] = 0x05U; /* CTC ONU Authentication */
 		if (req_type == 0x01U) {
-			resp[4] = 0x02U; /* Auth Response */
-			oam_put_be16(&resp[5], 37U);
-			resp[7] = 0x01U; /* LOID + Password */
-			pad_fixed_ascii(&resp[8], 24U, ctx->cfg.loid);
-			pad_fixed_ascii(&resp[32], 12U, ctx->cfg.loid_passwd);
-			(void)oam_send_frame(ctx, 0x0050U, 0xfeU, resp, 44U);
-			zte_secure_zero(resp, sizeof(resp));
-			zte_pond_log_event(ctx, "oam",
-					   "CTC LOID auth response sent (loid=%s)",
-					   ctx->cfg.loid[0] ? ctx->cfg.loid : "-");
+			if (epon_auth_skip_loid(ctx)) {
+				/*
+				 * MAC-only line (explicit epon_auth_mode=mac or
+				 * auto with empty LOID): decline CTC LOID auth
+				 * with NAK (Desired_Auth_Type=0x00) instead of
+				 * sending 36 zero bytes that provoke loid_not_found.
+				 */
+				resp[4] = 0x02U; /* Auth Response */
+				oam_put_be16(&resp[5], 2U);
+				resp[7] = 0x02U; /* Auth_Type: NAK */
+				resp[8] = 0x00U; /* Desired_Auth_Type: none/MAC */
+				(void)oam_send_frame(ctx, 0x0050U, 0xfeU, resp, 9U);
+				zte_pond_log_event_prio(
+					ctx, LOG_NOTICE, "oam",
+					"CTC LOID auth declined (%s): sent NAK desire=0x00 for MAC auth",
+					epon_auth_is_mac_only(ctx) ?
+					"epon_auth_mode=mac" : "empty LOID in auto mode");
+			} else {
+				resp[4] = 0x02U; /* Auth Response */
+				oam_put_be16(&resp[5], 37U);
+				resp[7] = 0x01U; /* LOID + Password */
+				pad_fixed_ascii(&resp[8], 24U, ctx->cfg.loid);
+				pad_fixed_ascii(&resp[32], 12U, ctx->cfg.loid_passwd);
+				(void)oam_send_frame(ctx, 0x0050U, 0xfeU, resp, 44U);
+				zte_secure_zero(resp, sizeof(resp));
+				zte_pond_log_event(ctx, "oam",
+						   "CTC LOID auth response sent (loid=%s)",
+						   ctx->cfg.loid[0] ? ctx->cfg.loid : "-");
+			}
 		} else {
 			/*
 			 * Reject unsupported auth type via CTC 2.1/3.0 Auth
@@ -629,6 +666,19 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 		else
 			ctx->auth_status = 4;
 		ctx->auth_status_dirty = true;
+		if (epon_auth_is_mac_only(ctx)) {
+			/*
+			 * Explicit MAC-only mode: do not self-silence for 60s
+			 * on a non-fatal OLT LOID probe failure; allow MAC-auth
+			 * datapath progression unless the OLT sends MPCP DEREG.
+			 */
+			zte_pond_log_event_prio(
+				ctx, LOG_WARNING, "oam",
+				"CTC LOID auth failure ignored in MAC-only mode (reason=%u: %s), keeping link active",
+				(unsigned int)fail,
+				zte_auth_meaning_str(ctx->auth_status));
+			return;
+		}
 		ctx->service_ready = false;
 		snprintf(ctx->backend_state, sizeof(ctx->backend_state),
 			 "auth_failed");
@@ -646,7 +696,7 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 		}
 #endif
 		zte_pond_log_event_prio(ctx, LOG_WARNING, "oam",
-					"CTC LOID auth FAILURE (reason=%u: %s), silencing 60s",
+					"CTC LOID auth FAILURE (reason=%u: %s), silencing 60s (auto EMAC soft-reset after expiry)",
 					(unsigned int)fail,
 					zte_auth_meaning_str(ctx->auth_status));
 	}
@@ -1194,6 +1244,34 @@ void zte_oam_periodic(struct zte_pond_ctx *ctx, uint64_t now_ms)
 		return;
 	}
 
+	/*
+	 * Zombie-O5 guard: if MPCP reports O5 for >= 15s without receiving a
+	 * single OLT OAM frame (e.g. stale LLID after OLT eviction), trigger a
+	 * rate-limited lossless EMAC soft-reset re-registration automatically.
+	 */
+	if (ctx->last_onu_state >= 5U && !ctx->oam_remote_seen &&
+	    !ctx->service_ready && ctx->epon_o5_since_ms &&
+	    now_ms >= ctx->epon_o5_since_ms + 15000ULL &&
+	    now_ms >= ctx->next_epon_rereg_ms) {
+#ifdef __linux__
+		if (ctx->pon_fd >= 0) {
+			struct zte_pon_config rcfg;
+
+			memset(&rcfg, 0, sizeof(rcfg));
+			rcfg.flags = ZTE_PON_CFG_F_REREGISTER;
+			if (ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_CONFIG, &rcfg) == 0) {
+				ctx->epon_o5_since_ms = now_ms;
+				ctx->next_epon_rereg_ms = now_ms + 30000ULL;
+				zte_pond_log_event_prio(
+					ctx, LOG_WARNING, "oam",
+					"EPON O5 with 0 OLT OAM frames for 15s (stale LLID), triggered EMAC soft-reset re-registration");
+				return;
+			}
+		}
+#endif
+		ctx->next_epon_rereg_ms = now_ms + 30000ULL;
+	}
+
 	if (!ctx->channel_available)
 		return;
 
@@ -1214,17 +1292,21 @@ void zte_oam_periodic(struct zte_pond_ctx *ctx, uint64_t now_ms)
 		return;
 
 	/*
-	 * MAC-auth / no-0x05 OLT fallback: allow 3s when LOID is unset or 5s
-	 * when LOID is configured for CTC 0x05 Auth Request to arrive before
-	 * marking service ready so MAC-auth OLTs do not deadlock on stale LOID.
+	 * MAC-auth / no-0x05 OLT fallback: allow 2s in explicit MAC-only mode,
+	 * 3s when LOID is unset, or 5s when LOID is configured for CTC 0x05
+	 * Auth Request to arrive before marking service ready.
 	 */
-	if (!ctx->service_ready && ctx->auth_status == -1 &&
+	if (!ctx->service_ready &&
+	    (ctx->auth_status == -1 || epon_auth_is_mac_only(ctx)) &&
 	    ctx->oam_disc_done_ms) {
-		uint64_t wait_ms = ctx->cfg.loid[0] ? 5000ULL : 3000ULL;
+		uint64_t wait_ms = epon_auth_is_mac_only(ctx) ? 2000ULL :
+				   (ctx->cfg.loid[0] ? 5000ULL : 3000ULL);
 
 		if (now_ms >= ctx->oam_disc_done_ms + wait_ms)
 			epon_maybe_mark_service_ready(
-				ctx, ctx->cfg.loid[0] ? "mac_auth_fallback" : "mac_auth");
+				ctx,
+				epon_auth_is_mac_only(ctx) ? "mac_auth_mode" :
+				(ctx->cfg.loid[0] ? "mac_auth_fallback" : "mac_auth"));
 	}
 
 	/* True 1-second IEEE 802.3ah safety keepalive when OLT is quiet */

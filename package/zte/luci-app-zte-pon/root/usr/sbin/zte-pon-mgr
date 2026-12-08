@@ -287,7 +287,7 @@ sync_factory_defaults() {
 }
 
 migrate_legacy_pon_mac() {
-	local pon_dev="$1" raw_mac="" hex="" norm_mac="" sec pon_sec="" pon_cur="" new_sec changed=0
+	local pon_dev="$1" raw_mac="" hex="" norm_mac="" sec pon_sec="" pon_cur="" new_sec changed=0 migrated=0
 
 	raw_mac="$(uci -q get pon.main.macaddr 2>/dev/null || uci -q get pon.main.pon_mac 2>/dev/null || true)"
 	[ -n "$raw_mac" ] || return 1
@@ -318,24 +318,31 @@ migrate_legacy_pon_mac() {
 				done
 				if [ -z "$pon_sec" ]; then
 					new_sec="$(uci -q add network device)"
-					if [ -n "$new_sec" ]; then
-						uci -q set "network.$new_sec.name=$pon_dev"
-						uci -q set "network.$new_sec.macaddr=$norm_mac"
-						uci -q commit network
+					if [ -n "$new_sec" ] &&
+					   uci -q set "network.$new_sec.name=$pon_dev" &&
+					   uci -q set "network.$new_sec.macaddr=$norm_mac" &&
+					   uci -q commit network; then
 						changed=1
+						migrated=1
 					fi
 				elif [ -z "$pon_cur" ]; then
-					uci -q set "$pon_sec.macaddr=$norm_mac"
-					uci -q commit network
-					changed=1
+					if uci -q set "$pon_sec.macaddr=$norm_mac" &&
+					   uci -q commit network; then
+						changed=1
+						migrated=1
+					fi
+				else
+					migrated=1
 				fi
 				;;
 		esac
 	fi
 
-	uci -q delete pon.main.macaddr 2>/dev/null || true
-	uci -q delete pon.main.pon_mac 2>/dev/null || true
-	uci -q commit pon 2>/dev/null || true
+	if [ "$migrated" -eq 1 ]; then
+		uci -q delete pon.main.macaddr 2>/dev/null || true
+		uci -q delete pon.main.pon_mac 2>/dev/null || true
+		uci -q commit pon 2>/dev/null || true
+	fi
 	[ "$changed" -eq 1 ]
 }
 
@@ -406,16 +413,15 @@ apply_pon() {
 		if [ ! -s "$CALIB_STATE" ]; then
 			/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
 		elif grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
-			local cur_mode want_epon=0 cal_src=""
+			local cur_mode want_cal_mode="gpon" cal_req=""
 			cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
 			case "$cur_mode" in
 				epon|epon-1g|1gepon|10gepon|10gepon_asym|10gepon-asym|10gepon_sym|10gepon-sym|epon-10g|xepon|0|1|4)
-					want_epon=1 ;;
+					want_cal_mode="epon" ;;
 			esac
-			cal_src="$(sed -n 's/^calib_source=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
-			if { [ "$want_epon" = "1" ] && printf '%s' "$cal_src" | grep -qi 'gpon'; } ||
-			   { [ "$want_epon" = "0" ] && printf '%s' "$cal_src" | grep -qi 'epon'; }; then
-				/usr/sbin/zte-pon-calibrate --force >/dev/null 2>&1 || true
+			cal_req="$(sed -n 's/^calib_requested_mode=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
+			if [ "$cal_req" != "$want_cal_mode" ]; then
+				/usr/sbin/zte-pon-calibrate >/dev/null 2>&1 || true
 			fi
 		fi
 	fi

@@ -698,18 +698,18 @@ static void maybe_reregister_epon_mac(struct zte_pond_ctx *ctx, uint64_t now_ms)
 	if (ioctl(ctx->pon_fd, ZTE_PON_IOC_GET_INFO, &info) < 0)
 		return;
 	if (!zte_mode_is_epon(info.pon_mode) || !info.initialized ||
-	    info.rx_los || info.onu_state < 5U)
+	    info.rx_los)
 		return;
 	/*
 	 * If state_seq changed since last sync, zte-ponctl already triggered
 	 * ZTE_PON_CFG_F_REREGISTER after programming the new netdev MAC.
 	 */
-	if (info.state_seq != ctx->last_state_seq) {
+	if (info.onu_state >= 5U && info.state_seq != ctx->last_state_seq) {
 		memcpy(ctx->epon_reg_mac, ctx->local_mac, 6U);
 		ctx->epon_reg_mac_valid = true;
 		return;
 	}
-	if (ctx->epon_reg_mac_valid &&
+	if (info.onu_state >= 5U && ctx->epon_reg_mac_valid &&
 	    memcmp(ctx->epon_reg_mac, ctx->local_mac, 6U) == 0)
 		return;
 
@@ -721,9 +721,10 @@ static void maybe_reregister_epon_mac(struct zte_pond_ctx *ctx, uint64_t now_ms)
 		ctx->next_epon_rereg_ms = now_ms + 3000ULL;
 		zte_pond_log_event_prio(
 			ctx, LOG_NOTICE, "state",
-			"EPON MAC changed to %02x:%02x:%02x:%02x:%02x:%02x while online, triggered MPCP re-registration",
+			"EPON MAC changed to %02x:%02x:%02x:%02x:%02x:%02x (state=%u), triggered EMAC soft-reset re-registration",
 			ctx->local_mac[0], ctx->local_mac[1], ctx->local_mac[2],
-			ctx->local_mac[3], ctx->local_mac[4], ctx->local_mac[5]);
+			ctx->local_mac[3], ctx->local_mac[4], ctx->local_mac[5],
+			(unsigned int)info.onu_state);
 	}
 }
 
@@ -812,6 +813,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 				ctx->service_ready = false;
 				ctx->flow_count = 0;
 				zte_oam_reset_state(ctx);
+				ctx->epon_o5_since_ms = zte_mono_ms();
 				ctx->auth_status = -1;
 				ctx->auth_status_dirty = false;
 				snprintf(ctx->backend_state,
@@ -828,6 +830,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 				ctx->auth_status = -1;
 				ctx->auth_status_dirty = false;
 				zte_oam_reset_state(ctx);
+				ctx->epon_o5_since_ms = zte_mono_ms();
 				push_datapath_to_kernel(ctx);
 				snprintf(ctx->backend_state,
 					 sizeof(ctx->backend_state),
@@ -849,6 +852,7 @@ static void sync_kernel_state(struct zte_pond_ctx *ctx)
 		} else {
 			ctx->epon_reg_mac_valid = false;
 			ctx->last_epon_cnt_valid = false;
+			ctx->epon_o5_since_ms = 0;
 			if (ctx->channel_available || ctx->last_onu_state >= 5U ||
 			    ctx->oam_remote_seen) {
 				ctx->channel_available = false;
@@ -1019,9 +1023,18 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 {
 	struct zte_uci_cfg new_cfg;
 	char old_netdev[sizeof(ctx->cfg.netdev)];
+	char old_loid[sizeof(ctx->cfg.loid)];
+	char old_loid_passwd[sizeof(ctx->cfg.loid_passwd)];
+	char old_oam_profile[sizeof(ctx->cfg.oam_profile)];
+	char old_epon_auth_mode[sizeof(ctx->cfg.epon_auth_mode)];
 	uint8_t old_mac[6];
+	bool auth_cfg_changed;
 
 	snprintf(old_netdev, sizeof(old_netdev), "%s", ctx->cfg.netdev);
+	snprintf(old_loid, sizeof(old_loid), "%s", ctx->cfg.loid);
+	snprintf(old_loid_passwd, sizeof(old_loid_passwd), "%s", ctx->cfg.loid_passwd);
+	snprintf(old_oam_profile, sizeof(old_oam_profile), "%s", ctx->cfg.oam_profile);
+	snprintf(old_epon_auth_mode, sizeof(old_epon_auth_mode), "%s", ctx->cfg.epon_auth_mode);
 	memcpy(old_mac, ctx->local_mac, 6U);
 	(void)zte_load_factory_info(&ctx->fac, false);
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon",
@@ -1030,14 +1043,39 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 	load_local_mac(ctx);
 	snapshot_uci_mac_state(ctx, pon_cfg_path);
 
+	auth_cfg_changed = strcmp(old_loid, ctx->cfg.loid) != 0 ||
+			   strcmp(old_loid_passwd, ctx->cfg.loid_passwd) != 0 ||
+			   strcmp(old_oam_profile, ctx->cfg.oam_profile) != 0 ||
+			   strcmp(old_epon_auth_mode, ctx->cfg.epon_auth_mode) != 0;
+	zte_secure_zero(old_loid_passwd, sizeof(old_loid_passwd));
+
 	if (!ctx->cfg.enabled || !zte_mode_is_epon(ctx->cfg.pon_mode) ||
 	    strcmp(old_netdev, ctx->cfg.netdev) != 0) {
 		zte_oam_close_socket(ctx);
 		ctx->next_oam_open_ms = 0;
 	}
 	if (ctx->cfg.enabled && zte_mode_is_epon(ctx->cfg.pon_mode)) {
-		if (memcmp(old_mac, ctx->local_mac, 6U) != 0)
+		bool mac_changed = memcmp(old_mac, ctx->local_mac, 6U) != 0;
+
+		if (mac_changed) {
 			maybe_reregister_epon_mac(ctx, zte_mono_ms());
+		} else if (auth_cfg_changed || ctx->auth_status >= 2) {
+			struct zte_pon_config rcfg;
+
+			ctx->auth_status = -1;
+			ctx->auth_status_dirty = false;
+			memset(&rcfg, 0, sizeof(rcfg));
+			rcfg.flags = ZTE_PON_CFG_F_REREGISTER;
+			if (ctx->pon_fd >= 0 &&
+			    ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_CONFIG, &rcfg) == 0) {
+				ctx->next_epon_rereg_ms = zte_mono_ms() + 3000ULL;
+				zte_pond_log_event_prio(
+					ctx, LOG_NOTICE, "reload",
+					"EPON auth config updated (auth_mode=%s, loid=%s), cancelled silence and triggered re-registration",
+					ctx->cfg.epon_auth_mode,
+					ctx->cfg.loid[0] ? "set" : "empty");
+			}
+		}
 		if (ctx->oam_fd < 0) {
 			ctx->next_oam_open_ms = 0;
 			try_open_oam_socket(ctx, zte_mono_ms());
@@ -1056,11 +1094,12 @@ static void reload_runtime_cfg(struct zte_pond_ctx *ctx, const char *pon_cfg_pat
 	}
 
 	zte_pond_log_event(ctx, "reload",
-			   "Reloaded config (mode=%s, sn=%s, mac=%02x:%02x:%02x:%02x:%02x:%02x, loid=%s)",
+			   "Reloaded config (mode=%s, sn=%s, mac=%02x:%02x:%02x:%02x:%02x:%02x, auth_mode=%s, loid=%s)",
 			   ctx->cfg.mode_str,
 			   ctx->cfg.sn[0] ? ctx->cfg.sn : "-",
 			   ctx->local_mac[0], ctx->local_mac[1], ctx->local_mac[2],
 			   ctx->local_mac[3], ctx->local_mac[4], ctx->local_mac[5],
+			   ctx->cfg.epon_auth_mode,
 			   ctx->cfg.loid[0] ? "set" : "empty");
 	log_cfg_warnings(ctx);
 }

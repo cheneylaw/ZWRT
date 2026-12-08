@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-pon-tools
 PKG_VERSION:=2.1
-PKG_RELEASE:=25
+PKG_RELEASE:=26
 PKG_FILE_DEPENDS:=$(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -35,8 +35,10 @@ endef
 
 define Package/zte-pon-tools/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/hotplug.d/iface $(1)/etc/init.d \
-		$(1)/etc/uci-defaults $(1)/lib/preinit $(1)/usr/bin $(1)/usr/sbin
+		$(1)/etc/uci-defaults $(1)/lib/preinit $(1)/lib/upgrade/keep.d \
+		$(1)/usr/bin $(1)/usr/sbin
 	$(INSTALL_CONF) ./files/pon.config $(1)/etc/config/pon
+	$(INSTALL_DATA) ./files/zte-pon-tools.keep $(1)/lib/upgrade/keep.d/zte-pon-tools
 	$(INSTALL_DATA) ./files/14-zte-pon-wan-guard $(1)/etc/hotplug.d/iface/14-zte-pon-wan-guard
 	$(INSTALL_BIN) ./files/zte-pon-mac.init $(1)/etc/init.d/zte-pon-mac
 	$(INSTALL_BIN) ./files/zte-pond.init $(1)/etc/init.d/zte-pond

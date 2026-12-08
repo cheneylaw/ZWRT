@@ -137,22 +137,23 @@ migrate_legacy_pon_uci() {
 	main_mac="$(uci -q get pon.main.macaddr 2>/dev/null || uci -q get pon.main.pon_mac 2>/dev/null || true)"
 	[ -n "$main_mac" ] && legacy_mac="$main_mac"
 	if [ -n "$legacy_mac" ]; then
-		migrate_pon_mac_to_network "$pon_dev" "$legacy_mac" || true
-	fi
-	if [ -n "$(uci -q get pon.main.macaddr 2>/dev/null || true)" ]; then
-		uci -q delete pon.main.macaddr
-		changed=1
-	fi
-	if [ -n "$(uci -q get pon.main.pon_mac 2>/dev/null || true)" ]; then
-		uci -q delete pon.main.pon_mac
-		changed=1
+		if migrate_pon_mac_to_network "$pon_dev" "$legacy_mac"; then
+			if [ -n "$(uci -q get pon.main.macaddr 2>/dev/null || true)" ]; then
+				uci -q delete pon.main.macaddr
+				changed=1
+			fi
+			if [ -n "$(uci -q get pon.main.pon_mac 2>/dev/null || true)" ]; then
+				uci -q delete pon.main.pon_mac
+				changed=1
+			fi
+		fi
 	fi
 
 	[ "$changed" -eq 1 ] && uci -q commit pon || true
 }
 
 ensure_bosa_calibration() {
-	local auto_cal cal_err cur_mode want_epon=0 cal_src=""
+	local auto_cal cal_err cur_mode want_mode="gpon" cal_req=""
 
 	auto_cal="$(uci -q get pon.main.auto_calibrate || echo 1)"
 	[ "$auto_cal" = "1" ] && [ -x /usr/sbin/zte-pon-calibrate ] || return 0
@@ -168,13 +169,12 @@ ensure_bosa_calibration() {
 		cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
 		case "$cur_mode" in
 			epon|epon-1g|1gepon|10gepon|10gepon_asym|10gepon-asym|10gepon_sym|10gepon-sym|epon-10g|xepon|0|1|4)
-				want_epon=1 ;;
+				want_mode="epon" ;;
 		esac
-		cal_src="$(sed -n 's/^calib_source=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
-		if { [ "$want_epon" = "1" ] && printf '%s' "$cal_src" | grep -qi 'gpon'; } ||
-		   { [ "$want_epon" = "0" ] && printf '%s' "$cal_src" | grep -qi 'epon'; }; then
-			if ! cal_err="$(/usr/sbin/zte-pon-calibrate --force 2>&1 >/dev/null)"; then
-				logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA mode-switch recalibration failed}"
+		cal_req="$(sed -n 's/^calib_requested_mode=//p' "$CALIB_STATE" 2>/dev/null | head -n 1)"
+		if [ "$cal_req" != "$want_mode" ]; then
+			if ! cal_err="$(/usr/sbin/zte-pon-calibrate 2>&1 >/dev/null)"; then
+				logger -t zte-pon-calibrate -p daemon.err "${cal_err:-BOSA mode-switch calibration failed}"
 			fi
 		fi
 	fi

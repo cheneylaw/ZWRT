@@ -1488,6 +1488,8 @@ void zte_pond_format_status_json(const struct zte_pond_ctx *ctx,
 	sb_appendf(sb, ",\"omcc_version\":%u", (unsigned int)ctx->cfg.omcc_ver);
 	sb_puts(sb, ",\"oam_profile\":");
 	sb_put_json_str(sb, ctx->cfg.oam_profile);
+	sb_puts(sb, ",\"epon_auth_mode\":");
+	sb_put_json_str(sb, ctx->cfg.epon_auth_mode[0] ? ctx->cfg.epon_auth_mode : "auto");
 	sb_appendf(sb, ",\"oam_discovery_complete\":%s",
 		   ctx->oam_discovery_complete ? "true" : "false");
 	sb_appendf(sb, ",\"oam_ctc_supported\":%s",

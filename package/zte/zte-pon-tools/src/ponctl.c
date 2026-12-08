@@ -44,6 +44,9 @@ struct pon_optical_telemetry {
 	char calib_chip[16];
 	char calib_status[24];
 	char calib_part[16];
+	char calib_source[128];
+	char calib_req_mode[16];
+	bool calib_mode_fallback;
 	int calib_bus;
 	uint32_t calib_bytes;
 	bool calib_busy;
@@ -249,6 +252,7 @@ static void read_optical_telemetry(int bus_override, struct pon_optical_telemetr
 	snprintf(opt->a2_status, sizeof(opt->a2_status), "unavailable");
 	snprintf(opt->a2_page, sizeof(opt->a2_page), "unavailable");
 	snprintf(opt->apd_lut_head, sizeof(opt->apd_lut_head), "readonly");
+	snprintf(opt->calib_source, sizeof(opt->calib_source), "none");
 	opt->calib_bytes = 0U;
 
 	if (zte_find_mtd_dev("GN25L95_datas", mtd_dev, sizeof(mtd_dev),
@@ -294,6 +298,12 @@ static void read_optical_telemetry(int bus_override, struct pon_optical_telemetr
 				snprintf(opt->apd_lut_head, sizeof(opt->apd_lut_head), "%s", eq);
 			else if ((!strcmp(line, "calib_chip") || !strcmp(line, "chip")) && *eq)
 				snprintf(opt->calib_chip, sizeof(opt->calib_chip), "%s", eq);
+			else if (!strcmp(line, "calib_source") && *eq)
+				snprintf(opt->calib_source, sizeof(opt->calib_source), "%s", eq);
+			else if (!strcmp(line, "calib_requested_mode") && *eq)
+				snprintf(opt->calib_req_mode, sizeof(opt->calib_req_mode), "%s", eq);
+			else if (!strcmp(line, "calib_mode_fallback") && *eq)
+				opt->calib_mode_fallback = (strcmp(eq, "1") == 0);
 		}
 		fclose(fp);
 	}
@@ -947,6 +957,12 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_put_json_str(&sb, opt.calib_part);
 	sb_puts(&sb, ",\"calib_status\":");
 	sb_put_json_str(&sb, opt.calib_status);
+	sb_puts(&sb, ",\"calib_source\":");
+	sb_put_json_str(&sb, opt.calib_source);
+	sb_puts(&sb, ",\"calib_requested_mode\":");
+	sb_put_json_str(&sb, opt.calib_req_mode);
+	sb_appendf(&sb, ",\"calib_mode_fallback\":%s",
+		   opt.calib_mode_fallback ? "true" : "false");
 	sb_appendf(&sb, ",\"calib_bytes\":%u,\"calib_busy\":%s",
 		   (unsigned int)opt.calib_bytes,
 		   opt.calib_busy ? "true" : "false");
@@ -1139,9 +1155,16 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 		printf("Optical DDM (bus=%s, chip=%s): %s\n",
 		       opt.i2c_bus, opt.chip, opt.a2_status);
 	}
-	if (opt.calib_bus >= 0)
-		printf("Optical calibration (bus=%d, chip=%s): %s\n",
+	if (opt.calib_bus >= 0) {
+		printf("Optical calibration (bus=%d, chip=%s): %s",
 		       opt.calib_bus, opt.calib_chip, opt.calib_status);
+		if (opt.calib_source[0] && strcmp(opt.calib_source, "none") != 0)
+			printf(" (src=%s%s)",
+			       opt.calib_source,
+			       opt.calib_mode_fallback ?
+			       ", cross-mode fallback: single-mode XG-PON BOSA" : "");
+		printf("\n");
+	}
 	printf("Datapath / Netdevs : service_ready=%u flows=%u | %s(%s, mac=%s, carrier=%d, rx=%llu, tx=%llu)\n",
 	       (unsigned int)info.service_ready,
 	       (unsigned int)info.flow_count,
@@ -1430,8 +1453,12 @@ static int cmd_ddm(const char *pon_cfg_path)
 	else
 		printf("calib_bus=unknown\n");
 	printf("calib_chip=%s\ncalib_partition=%s\ncalib_status=%s\n"
+	       "calib_source=%s\ncalib_requested_mode=%s\ncalib_mode_fallback=%u\n"
 	       "calib_bytes=%u\ncalib_busy=%u\napd_lut_head=%s\n",
 	       opt.calib_chip, opt.calib_part, opt.calib_status,
+	       opt.calib_source,
+	       opt.calib_req_mode[0] ? opt.calib_req_mode : "unknown",
+	       opt.calib_mode_fallback ? 1U : 0U,
 	       (unsigned int)opt.calib_bytes, opt.calib_busy ? 1U : 0U,
 	       opt.apd_lut_head);
 	if (opt.valid_ddm) {

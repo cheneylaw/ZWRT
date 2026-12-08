@@ -1484,3 +1484,27 @@ msgstr "EPON 短型号（c7/0001）"
 
 msgid "Optional 4-byte ONU_Model reported in CTC Extended OAM c7/0001 (e.g. 769E for TEWA-769E). Blank uses the first 4 bytes of Equipment ID; CTC 3.0 always reports full Equipment ID in Extended_Model."
 msgstr "可选：CTC 扩展 OAM c7/0001 上报的 4 字节短型号（如 TEWA-769E 对应的 769E）。留空默认取 Equipment ID 前 4 字节；CTC 3.0 同时在 16 字节 Extended_Model 字段上报完整 Equipment ID。"
+
+msgid "EPON Authentication Mode"
+msgstr "EPON 认证模式"
+
+msgid "Controls CTC Extended OAM 0x05 authentication. Auto sends LOID when set or declines with NAK when empty; MAC-only keeps CTC Churning/VLAN active while skipping LOID auth and 60s silence."
+msgstr "控制 CTC 扩展 OAM 0x05 认证行为。自动模式在配置了 LOID 时发送 LOID、留空时回 NAK；纯 MAC 模式保留 CTC 加密/VLAN 下发同时跳过 LOID 认证与 60 秒静默。"
+
+msgid "Auto (LOID if configured, else MAC NAK)"
+msgstr "自动（有 LOID 则发 LOID，留空则回 MAC NAK）"
+
+msgid "CTC LOID + Password"
+msgstr "CTC LOID + 密码"
+
+msgid "MAC-only (skip CTC LOID & 60s silence)"
+msgstr "纯 MAC 认证（跳过 CTC LOID 与 60 秒静默）"
+
+msgid "Calib File: "
+msgstr "校准文件："
+
+msgid "cross-mode fallback"
+msgstr "跨模回退"
+
+msgid "Single-mode XG-PON BOSA detected: using factory %s for shared 1270 nm / 1577 nm optics (expected; do not replace with another unit's epon.bin)."
+msgstr "检测到单模 XG-PON 光模块：正复用本机出厂 %s 驱动共用 1270 nm / 1577 nm 光路（属预期行为，请勿替换为他机 epon.bin）。"
