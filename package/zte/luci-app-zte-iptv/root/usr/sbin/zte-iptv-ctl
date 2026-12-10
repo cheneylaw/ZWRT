@@ -735,7 +735,7 @@ apply_config() {
 	local enabled mode wan_dev vlan_id vlan_prio macaddr mcast_vlan mcast_prio
 	local reserved_vids rvid
 	local br_sec full_pool cur_br_raw saved_specs merged_specs new_pulled_specs=""
-	local raw_sel sel_ports="" remain_ports="" tok rem_cnt
+	local raw_sel sel_ports="" remain_ports="" old_pulled="" tok rem_cnt
 	local wan_subif mcast_subif="" table_id
 	local lan_ip="" lan_mask="" lan_cidr="" main_lan_ip main_lan_mask main_lan_cidr=""
 	local auth_type opt60_payload bridge_ipoe
@@ -802,6 +802,9 @@ apply_config() {
 		[ "${mcast_vlan}" = "${vlan_id}" ] && mcast_vlan=""
 	fi
 
+	old_pulled="$(get_tracked_pulled_ports)"
+	bridge_ipoe="$(uci -q get zte_iptv.main.bridge_router_ipoe 2>/dev/null || echo 0)"
+
 	if [ "${mode}" = "ipoe_wan_only" ]; then
 		remain_ports="${full_pool}"
 		sel_ports=""
@@ -817,17 +820,29 @@ apply_config() {
 			esac
 		done
 		sel_ports="$(order_lan_ports "${sel_ports}")"
-		[ -n "${sel_ports}" ] || fail_json "当前模式需至少勾选 1 个绑定到 br-iptv 的物理 LAN 口（若不抽离网口请改选「纯上游 IPoE 接入」）"
-
-		for tok in ${full_pool}; do
-			case " ${sel_ports} " in
-				*" ${tok} "*) ;;
-				*) remain_ports="$(add_unique_word "${remain_ports}" "${tok}")" ;;
-			esac
-		done
-		rem_cnt="$(count_words "${remain_ports}")"
-		if [ "${rem_cnt}" -lt 1 ]; then
-			fail_json "防锁死保护已拦截：br-lan 至少必须保留 1 个物理 LAN 口（当前总端口: ${full_pool}）"
+		if [ -z "${sel_ports}" ]; then
+			if [ "${mode}" = "ipoe_bridge" ] && [ "${bridge_ipoe}" != "1" ]; then
+				uci set zte_iptv.main.enabled='0'
+				APPLY_RESTORED="$(teardown_and_restore)"
+				APPLY_ACTION="disabled_no_ports"
+				return 0
+			fi
+			mode="ipoe_wan_only"
+			uci set zte_iptv.main.mode='ipoe_wan_only'
+			remain_ports="${full_pool}"
+			APPLY_RESTORED="${old_pulled}"
+			APPLY_ACTION="downgraded_wan_only"
+		else
+			for tok in ${full_pool}; do
+				case " ${sel_ports} " in
+					*" ${tok} "*) ;;
+					*) remain_ports="$(add_unique_word "${remain_ports}" "${tok}")" ;;
+				esac
+			done
+			rem_cnt="$(count_words "${remain_ports}")"
+			if [ "${rem_cnt}" -lt 1 ]; then
+				fail_json "防锁死保护已拦截：br-lan 至少必须保留 1 个物理 LAN 口（当前总端口: ${full_pool}）"
+			fi
 		fi
 	fi
 
@@ -902,6 +917,17 @@ apply_config() {
 				break
 			fi
 		done
+	done
+
+	for tok in ${old_pulled}; do
+		case " ${sel_ports} " in
+			*" ${tok} "*) ;;
+			*)
+				if [ -L "/sys/class/net/br-iptv/brif/${tok}" ]; then
+					ip link set dev "${tok}" nomaster 2>/dev/null || true
+				fi
+				;;
+		esac
 	done
 
 	if [ "${mode}" = "ipoe_wan_only" ]; then
@@ -1551,8 +1577,12 @@ case "${cmd}" in
 		;;
 	apply)
 		acquire_lock
+		APPLY_ACTION="applied"
+		APPLY_RESTORED=""
 		apply_config 0
-		printf '{"ok":true}\n'
+		printf '{"ok":true,"action":"%s","restored_ports":' "$(json_escape "${APPLY_ACTION}")"
+		emit_json_str_array "${APPLY_RESTORED}"
+		printf '}\n'
 		;;
 	disable|stop)
 		acquire_lock

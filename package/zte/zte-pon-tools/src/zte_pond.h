@@ -293,6 +293,10 @@ struct zte_uci_cfg {
 	uint8_t omcc_ver;
 	bool omcc_ver_explicit;
 	int i2c_bus; /* -1 = auto-detect */
+	double ddm_tx_offset_db;
+	double ddm_rx_offset_db;
+	bool ddm_tx_offset_explicit;
+	bool ddm_rx_offset_explicit;
 	bool enh_sec_enable;
 	enum zte_enh_row_mode enh_row_mode;
 	enum zte_enh_psk_src enh_psk_src;

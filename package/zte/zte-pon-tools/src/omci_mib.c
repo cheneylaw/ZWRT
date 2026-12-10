@@ -794,8 +794,12 @@ static bool anig_read_and_encode_ddm(struct zte_pond_ctx *ctx,
 		temp_256 = (int16_t)get_be16(&a2[0]);
 		vcc_20mv = clamp_i16((long)((vcc_raw + 100U) / 200U));
 		bias_2ua = bias_raw;
-		tx_dbm = (tx_mw > 0.0001) ? (10.0 * log10(tx_mw)) : -40.0;
-		rx_dbm = (rx_mw > 0.0001) ? (10.0 * log10(rx_mw)) : -40.0;
+		tx_dbm = (tx_mw > 0.0001)
+			? (10.0 * log10(tx_mw) + ctx->cfg.ddm_tx_offset_db)
+			: -40.0;
+		rx_dbm = (rx_mw > 0.0001)
+			? (10.0 * log10(rx_mw) + ctx->cfg.ddm_rx_offset_db)
+			: -40.0;
 	}
 
 	rx_002dbm = clamp_i16(lround(rx_dbm * 500.0));

@@ -1508,3 +1508,24 @@ msgstr "跨模回退"
 
 msgid "Single-mode XG-PON BOSA detected: using factory %s for shared 1270 nm / 1577 nm optics (expected; do not replace with another unit's epon.bin)."
 msgstr "检测到单模 XG-PON 光模块：正复用本机出厂 %s 驱动共用 1270 nm / 1577 nm 光路（属预期行为，请勿替换为他机 epon.bin）。"
+
+msgid "RX Optical Power Offset (dB)"
+msgstr "接收光功率偏移 (dB)"
+
+msgid "TX Optical Power Offset (dB)"
+msgstr "发射光功率偏移 (dB)"
+
+msgid "Optional DDM display/OMCI compensation offset (-20 to +20 dB) to align raw SFF-8472 A2h readings with OEM or an optical power meter."
+msgstr "可选 DDM 显示/OMCI 补偿偏移（-20 至 +20 dB），用于将原始 SFF-8472 A2h 读数与原厂页面或光功率计对齐。"
+
+msgid "Enter a numeric offset in dB between -20 and +20 (up to 2 decimal places)."
+msgstr "请输入 -20 到 +20 之间的 dB 数值偏移（最多 2 位小数）。"
+
+msgid "Offset must be between -20 and +20 dB."
+msgstr "偏移量必须在 -20 到 +20 dB 之间。"
+
+msgid "DDM Offset: "
+msgstr "光功率偏移："
+
+msgid "raw"
+msgstr "原始"

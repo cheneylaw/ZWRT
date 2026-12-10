@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1092,8 +1093,6 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 {
 	static const uint8_t magic[8] = { 'T', 'A', 'G', 'H', '0', '2', '0', '1' };
 	ssize_t pos = -1;
-	char gpon_pw[24] = { 0 };
-	char sky_gpon_pw[24] = { 0 };
 	char raw_2180[36] = { 0 };
 	char raw_2181[36] = { 0 };
 	char raw_2182[36] = { 0 };
@@ -1175,8 +1174,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 					sizeof(out->vssn), false);
 			break;
 		case 2178:
-			tagh_copy_ascii(val, vlen, sky_gpon_pw,
-					sizeof(sky_gpon_pw), false);
+			/* GPONPWD (GPON PLOAM password; distinct from 2181 PONPASSWD). */
 			break;
 		case 2179:
 			tagh_copy_ascii(val, vlen, out->regid,
@@ -1204,30 +1202,31 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->mac, sizeof(out->mac), "%s", alt_mac);
 
 	/*
-	 * Reconcile OEM TAGH0201 vendor sub-schemas (verified from sismac/setmac):
-	 *  - Skyworth ("SKYW"): 2178=GPONPWD, 2180=PONLOID, 2181=PONPASSWD,
-	 *    2182=EPONSN (8-hex VSSN), 2183=MODELID.
-	 *  - ZTE ("ZTEG" / generic): 2180=GPONPWD, 2181=LOID, 2182=LOID_PASSWD,
-	 *    2183=FirstUseDate (CMCC) or PSK (CT) — never model.
+	 * Reconcile OEM TAGH0201 TLV schema (verified from ZTE g7615-ct /
+	 * f7005mv3 setmac and Skyworth sismac @ 0x4224):
+	 *  - Common (ZTE "ZTEG" & Skyworth "SKYW"):
+	 *      2176=VENDORID, 2177=GPONSN (8-hex VSSN), 2178=GPONPWD,
+	 *      2179=REG_ID, 2180=PONLOID, 2181=PONPASSWD,
+	 *      2182=EPONSN (fallback 8-hex VSSN / 12-char SN).
+	 *  - Tag 2183 is vendor-specific: MODELID on Skyworth ("SKYW"),
+	 *    but FirstUseDate (CMCC) or PSK (CT) on ZTE — never model.
 	 */
-	if (strncasecmp(out->vendor_id, "SKYW", 4U) == 0 ||
-	    strncasecmp(out->sn, "SKYW", 4U) == 0) {
-		snprintf(gpon_pw, sizeof(gpon_pw), "%s", sky_gpon_pw);
-		snprintf(out->loid, sizeof(out->loid), "%s", raw_2180);
-		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", raw_2181);
-		if (!out->vssn[0] && raw_2182[0])
-			snprintf(out->vssn, sizeof(out->vssn), "%s", raw_2182);
-		if (!out->model[0] && raw_2183[0])
-			snprintf(out->model, sizeof(out->model), "%s", raw_2183);
-	} else {
-		snprintf(gpon_pw, sizeof(gpon_pw), "%.*s",
-			 (int)(sizeof(gpon_pw) - 1), raw_2180);
-		snprintf(out->loid, sizeof(out->loid), "%.*s",
-			 (int)(sizeof(out->loid) - 1), raw_2181);
-		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
-			 (int)(sizeof(out->loid_passwd) - 1), raw_2182);
-	}
-	zte_secure_zero(sky_gpon_pw, sizeof(sky_gpon_pw));
+	snprintf(out->loid, sizeof(out->loid), "%.*s",
+		 (int)(sizeof(out->loid) - 1), raw_2180);
+	snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%.*s",
+		 (int)(sizeof(out->loid_passwd) - 1), raw_2181);
+	if (!out->vssn[0] && strlen(raw_2182) == 8U)
+		snprintf(out->vssn, sizeof(out->vssn), "%.*s",
+			 (int)(sizeof(out->vssn) - 1), raw_2182);
+	else if (!out->sn[0] && is_valid_gpon_sn12(raw_2182))
+		snprintf(out->sn, sizeof(out->sn), "%.*s",
+			 (int)(sizeof(out->sn) - 1), raw_2182);
+	if ((strncasecmp(out->vendor_id, "SKYW", 4U) == 0 ||
+	     strncasecmp(out->sn, "SKYW", 4U) == 0) &&
+	    !out->model[0] && raw_2183[0])
+		snprintf(out->model, sizeof(out->model), "%.*s",
+			 (int)(sizeof(out->model) - 1), raw_2183);
+
 	zte_secure_zero(raw_2180, sizeof(raw_2180));
 	zte_secure_zero(raw_2181, sizeof(raw_2181));
 	zte_secure_zero(raw_2182, sizeof(raw_2182));
@@ -1247,10 +1246,8 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 	else if (!out->sn[0] && out->vendor_id[0] && out->vssn[0])
 		snprintf(out->sn, sizeof(out->sn), "%.4s%.15s",
 			 out->vendor_id, out->vssn);
-	if (!out->sn[0] && !out->mac[0]) {
-		zte_secure_zero(gpon_pw, sizeof(gpon_pw));
+	if (!out->sn[0] && !out->mac[0])
 		return -ENODATA;
-	}
 
 	/*
 	 * On boards like F7005MV3, tag 512 holds the real 12-char PON SN
@@ -1263,14 +1260,6 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 		snprintf(out->vssn, sizeof(out->vssn), "%.8s", out->sn + 4);
 	}
 
-	if (!out->loid[0] && out->vssn[0] &&
-	    strcasecmp(out->loid_passwd, out->vssn) == 0)
-		zte_secure_zero(out->loid_passwd, sizeof(out->loid_passwd));
-
-	if (out->loid[0] && !out->loid_passwd[0] && gpon_pw[0])
-		snprintf(out->loid_passwd, sizeof(out->loid_passwd), "%s", gpon_pw);
-
-	zte_secure_zero(gpon_pw, sizeof(gpon_pw));
 	out->valid = true;
 	return 0;
 }
@@ -1965,6 +1954,26 @@ static void apply_common_pon_opt(struct zte_uci_cfg *cfg, const char *key,
 
 		if (endp && *endp == '\0' && b >= 0 && b <= 15)
 			cfg->i2c_bus = (int)b;
+	} else if (!strcmp(key, "ddm_tx_offset") && *val &&
+		   (!only_if_empty || !cfg->ddm_tx_offset_explicit)) {
+		char *endp = NULL;
+		double d = strtod(val, &endp);
+
+		if (endp && endp != val && *endp == '\0' && isfinite(d) &&
+		    d >= -20.0 && d <= 20.0) {
+			cfg->ddm_tx_offset_db = fabs(d) < 1e-6 ? 0.0 : d;
+			cfg->ddm_tx_offset_explicit = true;
+		}
+	} else if (!strcmp(key, "ddm_rx_offset") && *val &&
+		   (!only_if_empty || !cfg->ddm_rx_offset_explicit)) {
+		char *endp = NULL;
+		double d = strtod(val, &endp);
+
+		if (endp && endp != val && *endp == '\0' && isfinite(d) &&
+		    d >= -20.0 && d <= 20.0) {
+			cfg->ddm_rx_offset_db = fabs(d) < 1e-6 ? 0.0 : d;
+			cfg->ddm_rx_offset_explicit = true;
+		}
 	} else if (!strcmp(key, "operator_id") && *val) {
 		snprintf(cfg->operator_id, sizeof(cfg->operator_id), "%s", val);
 	} else if (!strcmp(key, "omcc_version") && *val &&

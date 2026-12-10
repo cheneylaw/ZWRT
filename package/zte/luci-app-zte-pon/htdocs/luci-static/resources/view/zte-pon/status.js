@@ -545,6 +545,20 @@ return view.extend({
 				E('strong', {}, calibSrc + (calibFallback ? ' (' + _('cross-mode fallback') + ')' : ''))
 			]));
 		}
+		var rxOff = Number(opt.ddm_rx_offset || 0);
+		var txOff = Number(opt.ddm_tx_offset || 0);
+		if (Math.abs(rxOff) >= 0.005 || Math.abs(txOff) >= 0.005) {
+			var offStr = 'RX ' + (rxOff >= 0 ? '+' : '') + rxOff.toFixed(2) +
+				' / TX ' + (txOff >= 0 ? '+' : '') + txOff.toFixed(2) + ' dB';
+			if (typeof opt.rx_power_raw_dbm === 'number' && typeof opt.tx_power_raw_dbm === 'number') {
+				offStr += ' (' + _('raw') + ' ' + opt.rx_power_raw_dbm.toFixed(2) +
+					' / ' + opt.tx_power_raw_dbm.toFixed(2) + ' dBm)';
+			}
+			bosaItems.push(E('span', {}, [
+				_('DDM Offset: '),
+				E('strong', {}, offStr)
+			]));
+		}
 
 		var cardChildren = [
 			E('div', { 'class': 'zpon-card-header' }, [

@@ -19,15 +19,16 @@
  *             This is NOT the SG350H GPY211C@MDIO1 PHY7 design.
  *  - 1G:      3x internal GE PHY 0xb/0xc/0xd @ MDIO0 -> SMAC1..3
  *             (vendor mdio0 "uni-phy" list, "init done lan port 1..4")
- *  - Upstream PON: COMBO module (XG-PON + GPON), GN28L95 BOSA.
- *             Vendor dmesg runs both "mode_xgpon_nsyn_cfg" and
- *             "mode_gpon_cfg_201" at boot, then commits
- *             "pon mode UP_WAN_XGPON 512" from port_info.wan=512.
- *             "bsp_i2c_probe 0x50 success", "vendor ZTE_XGPON1ASY",
- *             optical EEPROM BOB_GN28L95_GPON_ZX279133_104.bin.
- *             ZWRT's driver has both profiles and defaults to xgpon via
- *             zte-pon-tools (/etc/config/pon); switch to GPON with
- *             "uci set pon.main.mode=gpon && uci commit pon && zte-ponctl apply --reinit".
+ *  - Upstream PON: 10G/2.5G XG-PON1 asymmetric BOSA (GN28L95, EEPROM vendor
+ *             "ZTE_XGPON1ASY", 1270 nm TX / 1577 nm RX; optical EEPROM
+ *             BOB_GN28L95_GPON_ZX279133_104.bin where "GPON" denotes the ITU-T
+ *             family vs EPON). Vendor dmesg runs "mode_xgpon_nsyn_cfg" for the
+ *             upstream ONU and "mode_gpon_cfg_201" for the ZX279201 downstream
+ *             FTTR mini-OLT, then commits "pon mode UP_WAN_XGPON 512" from
+ *             port_info.wan=512. Because the ZTE_XGPON1ASY optical WDM filter
+ *             is 1577 nm RX only, a pure 1490 nm GPON OLT will read -40 dBm RX
+ *             on XG-PON1ASY BOM units; use XG-PON mode (default) on XG-PON
+ *             lines.
  *  - FTTR downstream optical port: internal mini-OLT block of the ZX279133
  *             ASIC, exposed by the vendor kernel as netdev "mini-olt"
  *             (S99modules: "ifconfig mini-olt promisc; ifconfig mini-olt up";
@@ -219,6 +220,43 @@
 		zte,split-write;
 		zte,frame-gap-us = <12>;
 		phy-handle = <&rtl8221b>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: CPU-facing conduit to the 9132 peer link.  Not a
+			 * user netdev; the SoC side is the eth0 conduit.
+			 */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT (not a user Ethernet LAN
+			 * port); keep disabled until FTTR OLT support is implemented.
+			 */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: 2.5G RTL8226B user port.  The SoC side is the
+			 * XMAC0 conduit (eth0); this label is the user-facing
+			 * netdev created by the companion LAN driver.
+			 */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&rtl8221b>;
+			};
+		};
 	};
 };
 
@@ -254,8 +292,9 @@
  * here so MT7916 uses 16B WOE (patch 428) cleanly alongside UNI57 (patch 431).
  */
 &nppt {
-	label = "lan1";
+	label = "eth0";
 	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
 	phy-mode = "10gbase-r";
 
 	fixed-link {

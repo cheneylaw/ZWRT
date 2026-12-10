@@ -59,6 +59,10 @@ struct pon_optical_telemetry {
 	double tx_bias_ma;
 	double tx_power_dbm;
 	double rx_power_dbm;
+	double tx_power_raw_dbm;
+	double rx_power_raw_dbm;
+	double ddm_tx_offset_db;
+	double ddm_rx_offset_db;
 };
 
 struct pon_netdev_stat {
@@ -238,7 +242,9 @@ static double mw_to_dbm(double mw)
 }
 #endif
 
-static void read_optical_telemetry(int bus_override, struct pon_optical_telemetry *opt)
+static void read_optical_telemetry(int bus_override, double tx_offset_db,
+				   double rx_offset_db,
+				   struct pon_optical_telemetry *opt)
 {
 	char mtd_dev[64], mtd_idx[32], line[256];
 	FILE *fp;
@@ -246,6 +252,8 @@ static void read_optical_telemetry(int bus_override, struct pon_optical_telemetr
 
 	memset(opt, 0, sizeof(*opt));
 	opt->calib_bus = -1;
+	opt->ddm_tx_offset_db = tx_offset_db;
+	opt->ddm_rx_offset_db = rx_offset_db;
 	snprintf(opt->chip, sizeof(opt->chip), "unknown");
 	snprintf(opt->calib_chip, sizeof(opt->calib_chip), "unknown");
 	snprintf(opt->i2c_bus, sizeof(opt->i2c_bus), "unavailable");
@@ -350,13 +358,22 @@ static void read_optical_telemetry(int bus_override, struct pon_optical_telemetr
 				uint16_t tx_raw = (uint16_t)(((uint16_t)a2[6] << 8) | a2[7]);
 				uint16_t rx_raw = (uint16_t)(((uint16_t)a2[8] << 8) | a2[9]);
 
+				double tx_mw = (double)tx_raw * 0.0001;
+				double rx_mw = (double)rx_raw * 0.0001;
+
 				snprintf(opt->a2_status, sizeof(opt->a2_status), "raw");
 				opt->valid_ddm = true;
 				opt->temp_c = (double)temp_raw / 256.0;
 				opt->vcc_v = (double)vcc_raw * 0.0001;
 				opt->tx_bias_ma = (double)bias_raw * 0.002;
-				opt->tx_power_dbm = mw_to_dbm((double)tx_raw * 0.0001);
-				opt->rx_power_dbm = mw_to_dbm((double)rx_raw * 0.0001);
+				opt->tx_power_raw_dbm = mw_to_dbm(tx_mw);
+				opt->rx_power_raw_dbm = mw_to_dbm(rx_mw);
+				opt->tx_power_dbm = (tx_mw > 0.0001)
+					? (opt->tx_power_raw_dbm + opt->ddm_tx_offset_db)
+					: opt->tx_power_raw_dbm;
+				opt->rx_power_dbm = (rx_mw > 0.0001)
+					? (opt->rx_power_raw_dbm + opt->ddm_rx_offset_db)
+					: opt->rx_power_raw_dbm;
 			}
 		}
 		close(fd);
@@ -759,7 +776,7 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	}
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, &opt);
+	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -972,16 +989,21 @@ static int cmd_status_json(const char *dev_path, const char *pon_cfg_path,
 	sb_put_json_str(&sb, opt.a2_page);
 	sb_puts(&sb, ",\"apd_lut_head\":");
 	sb_put_json_str(&sb, opt.apd_lut_head);
+	sb_appendf(&sb, ",\"ddm_tx_offset\":%.2f,\"ddm_rx_offset\":%.2f",
+		   opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
 	if (opt.valid_ddm) {
 		sb_appendf(&sb,
 			   ",\"temp_c\":%.2f,\"vcc_v\":%.3f,\"tx_bias_ma\":%.2f,"
-			   "\"tx_power_dbm\":%.2f,\"rx_power_dbm\":%.2f}",
+			   "\"tx_power_dbm\":%.2f,\"rx_power_dbm\":%.2f,"
+			   "\"tx_power_raw_dbm\":%.2f,\"rx_power_raw_dbm\":%.2f}",
 			   opt.temp_c, opt.vcc_v, opt.tx_bias_ma,
-			   opt.tx_power_dbm, opt.rx_power_dbm);
+			   opt.tx_power_dbm, opt.rx_power_dbm,
+			   opt.tx_power_raw_dbm, opt.rx_power_raw_dbm);
 	} else {
 		sb_puts(&sb,
 			",\"temp_c\":null,\"vcc_v\":null,\"tx_bias_ma\":null,"
-			"\"tx_power_dbm\":null,\"rx_power_dbm\":null}");
+			"\"tx_power_dbm\":null,\"rx_power_dbm\":null,"
+			"\"tx_power_raw_dbm\":null,\"rx_power_raw_dbm\":null}");
 	}
 
 	/* Netdevs: native PON netdev + '<pon>.<vid>' VLAN subinterfaces ONLY */
@@ -1054,7 +1076,7 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	close(fd);
 
 	load_sysfs_extra(ucfg.netdev, &ex);
-	read_optical_telemetry(ucfg.i2c_bus, &opt);
+	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	read_netdev_stat(ucfg.netdev, &pon_nd);
 	nvlan = collect_pon_vlan_stats(ucfg.netdev, vlans, 16U);
 
@@ -1147,10 +1169,16 @@ static int cmd_status_human(const char *dev_path, const char *pon_cfg_path,
 	       (unsigned int)info.deactivate_cnt,
 	       (unsigned int)info.disable_sn_cnt);
 	if (opt.valid_ddm) {
-		printf("Optical DDM (bus=%s, chip=%s): RX=%.2f dBm TX=%.2f dBm Bias=%.2f mA Temp=%.2f C Vcc=%.3f V\n",
+		printf("Optical DDM (bus=%s, chip=%s): RX=%.2f dBm TX=%.2f dBm Bias=%.2f mA Temp=%.2f C Vcc=%.3f V",
 		       opt.i2c_bus, opt.chip,
 		       opt.rx_power_dbm, opt.tx_power_dbm, opt.tx_bias_ma,
 		       opt.temp_c, opt.vcc_v);
+		if (fabs(opt.ddm_rx_offset_db) >= 0.005 ||
+		    fabs(opt.ddm_tx_offset_db) >= 0.005)
+			printf(" (offset RX=%+.2f TX=%+.2f dB, raw RX=%.2f TX=%.2f dBm)",
+			       opt.ddm_rx_offset_db, opt.ddm_tx_offset_db,
+			       opt.rx_power_raw_dbm, opt.tx_power_raw_dbm);
+		putchar('\n');
 	} else {
 		printf("Optical DDM (bus=%s, chip=%s): %s\n",
 		       opt.i2c_bus, opt.chip, opt.a2_status);
@@ -1444,7 +1472,7 @@ static int cmd_ddm(const char *pon_cfg_path)
 	struct pon_optical_telemetry opt;
 
 	(void)zte_load_uci_cfg(pon_cfg_path, "/etc/config/zte-pon", NULL, &ucfg);
-	read_optical_telemetry(ucfg.i2c_bus, &opt);
+	read_optical_telemetry(ucfg.i2c_bus, ucfg.ddm_tx_offset_db, ucfg.ddm_rx_offset_db, &opt);
 	zte_secure_zero(&ucfg, sizeof(ucfg));
 	printf("chip=%s\ni2c_bus=%s\na2_page=%s\na2_status=%s\n",
 	       opt.chip, opt.i2c_bus, opt.a2_page, opt.a2_status);
@@ -1454,18 +1482,21 @@ static int cmd_ddm(const char *pon_cfg_path)
 		printf("calib_bus=unknown\n");
 	printf("calib_chip=%s\ncalib_partition=%s\ncalib_status=%s\n"
 	       "calib_source=%s\ncalib_requested_mode=%s\ncalib_mode_fallback=%u\n"
-	       "calib_bytes=%u\ncalib_busy=%u\napd_lut_head=%s\n",
+	       "calib_bytes=%u\ncalib_busy=%u\napd_lut_head=%s\n"
+	       "ddm_tx_offset=%.2f\nddm_rx_offset=%.2f\n",
 	       opt.calib_chip, opt.calib_part, opt.calib_status,
 	       opt.calib_source,
 	       opt.calib_req_mode[0] ? opt.calib_req_mode : "unknown",
 	       opt.calib_mode_fallback ? 1U : 0U,
 	       (unsigned int)opt.calib_bytes, opt.calib_busy ? 1U : 0U,
-	       opt.apd_lut_head);
+	       opt.apd_lut_head, opt.ddm_tx_offset_db, opt.ddm_rx_offset_db);
 	if (opt.valid_ddm) {
 		printf("temp_c=%.2f\nvcc_v=%.3f\ntx_bias_ma=%.2f\n"
-		       "tx_power_dbm=%.2f\nrx_power_dbm=%.2f\n",
+		       "tx_power_dbm=%.2f\nrx_power_dbm=%.2f\n"
+		       "tx_power_raw_dbm=%.2f\nrx_power_raw_dbm=%.2f\n",
 		       opt.temp_c, opt.vcc_v, opt.tx_bias_ma,
-		       opt.tx_power_dbm, opt.rx_power_dbm);
+		       opt.tx_power_dbm, opt.rx_power_dbm,
+		       opt.tx_power_raw_dbm, opt.rx_power_raw_dbm);
 	}
 	return 0;
 }
@@ -2638,13 +2669,23 @@ static bool gn28l97_luts_match(int fd, const uint8_t blob[1024])
 
 static bool gn28l96_blob_matches(int fd, const uint8_t blob[1024])
 {
-	uint8_t p80[32], p81[9], a2_60[10];
+	uint8_t p80[48], p81[9], a2_60[10];
 
 	if (!gn28l97_luts_match(fd, blob))
 		return false;
+	/*
+	 * On GN28L97, Page 0x80 0x8e..0x99 hold live closed-loop DAC values
+	 * (e.g. 0x92..0x93), 0xa1 is forced to 0x00 by OEM init_GN25L95, and
+	 * 0xa6 reports live RX_LOS status (0x00 lit vs 0x01 dark). Compare
+	 * only the static configuration slices so calibrated chips do not
+	 * falsely mismatch and re-flash on every check.
+	 */
 	if (gn28l96_select_page(fd, 0x80U, 5000U) != 0 ||
 	    i2c_reg_read(fd, 0x51U, 0x80U, p80, sizeof(p80)) != 0 ||
-	    memcmp(p80, blob + 0x200, sizeof(p80)) != 0)
+	    memcmp(p80 + 0x00, blob + 0x200, 14U) != 0 ||
+	    memcmp(p80 + 0x1a, blob + 0x21a, 7U) != 0 ||
+	    memcmp(p80 + 0x22, blob + 0x222, 4U) != 0 ||
+	    memcmp(p80 + 0x27, blob + 0x227, 9U) != 0)
 		return false;
 	if (gn28l96_select_page(fd, 0x81U, 5000U) != 0 ||
 	    i2c_reg_read(fd, 0x51U, 0x8cU, p81, sizeof(p81)) != 0 ||
@@ -3010,6 +3051,8 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 		bool chip_detected = gn28l96_detect_chip_name(fd, chip_name,
 							   sizeof(chip_name),
 							   &saved_page);
+		bool is_gn28l97 = gn28l97_blob ||
+				  (chip_detected && strcmp(chip_name, "GN28L97") == 0);
 		if (gn28l97_blob && (!chip_detected || strcmp(chip_name, "GN28L97"))) {
 			fprintf(stderr, "zte-ponctl: cannot verify GN28L97 optical chip on %s\n",
 				i2c_dev);
@@ -3049,7 +3092,7 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 		}
 
 		/* 1. GN28L97 accepts the four password bytes in a single write. */
-		if (gn28l97_blob) {
+		if (is_gn28l97) {
 			uint8_t password[] = { 0x7bU, 0xffU, 0xffU, 0xffU, 0xffU };
 
 			ret = i2c_write_delay(fd, 0x51U, password, sizeof(password), 200000U);
@@ -3061,6 +3104,18 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			if (!ret)
 				usleep(200000U);
 		}
+		/*
+		 * OEM GN28L96.ko:bob_init clears Page 0x81 reg 0x8d (EEPROM_CTRL_1)
+		 * to 0 before modifying calibrated pages and re-enables 0x8d=0x01
+		 * only at final commit. Ensure warm --force re-calibration starts
+		 * with 0x8d=0x00.
+		 */
+		if (!ret)
+			ret = gn28l96_select_page(fd, 0x81U, 5000U);
+		if (!ret)
+			ret = i2c_write_reg_delay(fd, 0x51U, 0x8dU, 0x00U, 10000U);
+		if (!ret)
+			ret = gn28l96_select_page(fd, 0x00U, 5000U);
 
 		/* 2. A0h (0x50:0x00..0xff): probe first; skip NACK on EEPROM-less BOSA */
 		if (!ret && i2c_reg_read(fd, 0x50U, 0x00U, &probe_a0, 1U) == 0) {
@@ -3152,10 +3207,14 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x81U, 5000U);
 		for (r = 0x80; r <= 0xff && !ret; r++) {
+			uint8_t v = blob[0x280 + (r - 0x80)];
+
 			if (!gn28l96_page81_writable((uint8_t)r))
 				continue;
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r,
-						  blob[0x280 + (r - 0x80)], 3000U);
+			/* Hold EEPROM_CTRL_1 (0x8d) at 0 until Step 12 final commit. */
+			if (r == 0x8d)
+				v = 0x00U;
+			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, v, 3000U);
 			if (!ret)
 				wrote++;
 		}
@@ -3201,7 +3260,7 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 							  3000U);
 			}
 		}
-		if (!ret && gn28l97_blob && !gn28l97_luts_match(fd, blob)) {
+		if (!ret && is_gn28l97 && !gn28l97_luts_match(fd, blob)) {
 			fprintf(stderr, "zte-ponctl: GN28L97 Bias/APD LUT readback mismatch\n");
 			ret = -EIO;
 		}
@@ -3213,18 +3272,38 @@ static int cmd_calibrate_bin_ex(const char *blob_path, int bus, bool force,
 			ret = gn28l96_select_page(fd, 0x02U, 5000U);
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x00U, 5000U);
-		for (r = 0x7b; r <= 0x7e && !ret; r++)
-			ret = i2c_write_reg_delay(fd, 0x51U, (uint8_t)r, 0xffU, 3000U);
+		if (!ret) {
+			if (is_gn28l97) {
+				uint8_t password[] = { 0x7bU, 0xffU, 0xffU, 0xffU, 0xffU };
+
+				ret = i2c_write_delay(fd, 0x51U, password,
+						      sizeof(password), 3000U);
+			} else {
+				for (r = 0x7b; r <= 0x7e && !ret; r++)
+					ret = i2c_write_reg_delay(fd, 0x51U,
+								  (uint8_t)r,
+								  0xffU, 3000U);
+			}
+		}
 		if (!ret)
 			ret = gn28l96_select_page(fd, 0x81U, 10000U);
 		if (!ret)
 			ret = i2c_write_reg_delay(fd, 0x51U, 0x8dU, 0x01U, 10000U);
 		if (!ret) {
-			(void)gn28l96_select_page(fd, 0x00U, 50000U);
+			uint8_t cur6e = 0;
+
+			(void)gn28l96_select_page(fd, 0x00U, 10000U);
+			/* OEM GN28L96.ko:bob_init @ 0x2cc8..0x2ce8 final soft-TX clear */
+			if (i2c_reg_read(fd, 0x51U, 0x6eU, &cur6e, 1U) == 0 &&
+			    (cur6e & 0x40U))
+				(void)i2c_write_reg_delay(fd, 0x51U, 0x6eU,
+							  (uint8_t)(cur6e & ~0x40U),
+							  3000U);
+			usleep(50000U);
 			(void)i2c_reg_read(fd, 0x51U, 0x60U, a2_60, sizeof(a2_60));
 		}
 
-		if (ret && gn28l97_blob && gn28l96_select_page(fd, saved_page, 5000U))
+		if (ret && is_gn28l97 && gn28l96_select_page(fd, saved_page, 5000U))
 			fprintf(stderr, "zte-ponctl: cannot restore GN28L97 page 0x%02x\n",
 				saved_page);
 		close(fd);

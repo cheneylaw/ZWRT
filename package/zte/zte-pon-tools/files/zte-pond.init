@@ -232,6 +232,18 @@ start_service() {
 	procd_close_instance
 }
 
+stop_service() {
+	local enabled pon_dev
+
+	has_pon_hardware || return 0
+	enabled="$(uci -q get pon.main.enabled || echo 1)"
+	if [ "$enabled" = "0" ]; then
+		pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
+		[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
+		[ -x /usr/sbin/zte-ponctl ] && /usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
+	fi
+}
+
 reload_service() {
 	local enabled pon_dev
 

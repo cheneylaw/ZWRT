@@ -119,8 +119,12 @@ define Device/zte_g7615
   DEVICE_DTS_CONFIG := conf@132SG
   KERNEL_INITRAMFS = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
-  # Temporarily disable sysupgrade.bin while the community webuboot partition layout is finalized.
-  IMAGES :=
+  DEVICE_PACKAGES += \
+	kmod-mt7915e \
+	kmod-mt7916-firmware \
+	wpad-openssl \
+	zte-wlan-caldata
+  IMAGES := sysupgrade.bin
   SUPPORTED_DEVICES += zte,g7615 zte,g7615-cu zte,g7615-ct
 endef
 TARGET_DEVICES += zte_g7615
