@@ -78,6 +78,14 @@ if [ -z "$(uci -q get prism.config.dport_mode 2>/dev/null || true)" ]; then
 	prism_dirty=1
 fi
 
+cur_chn6_url="$(uci -q get prism.config.chnroute6_url 2>/dev/null || true)"
+case "$cur_chn6_url" in
+	*herrbischoff/country-ip-blocks*/ipv6/cn.cidr)
+		uci -q set prism.config.chnroute6_url=''
+		prism_dirty=1
+		;;
+esac
+
 # Migrate legacy bypass_lan_ips / bypass_ips / bypass_macs into unified ACL rules
 old_lan_ips="$(uci -q get prism.config.bypass_lan_ips 2>/dev/null || true)"
 old_wan_ips="$(uci -q get prism.config.bypass_ips 2>/dev/null || true)"

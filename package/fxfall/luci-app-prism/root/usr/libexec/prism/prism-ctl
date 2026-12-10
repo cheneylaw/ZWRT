@@ -399,7 +399,7 @@ load_uci_cfg() {
 	config_get CFG_CHN_URL config chnroute_url ""
 	[ -n "$CFG_CHN_URL" ] || CFG_CHN_URL="${_hs}${_cdn}/mayaxcn/china-ip-list@master/chnroute.txt"
 	config_get CFG_CHN6_URL config chnroute6_url ""
-	[ -n "$CFG_CHN6_URL" ] || CFG_CHN6_URL="${_hs}${_cdn}/herrbischoff/country-ip-blocks@master/ipv6/cn.cidr"
+	[ -n "$CFG_CHN6_URL" ] || CFG_CHN6_URL="${_hs}${_cdn}/mayaxcn/china-ip-list@master/chnroute_v6.txt"
 	config_get CFG_GEO_AUTO config geo_auto_update "0"
 	config_get CFG_ACL_MODE config acl_mode ""
 	if [ -z "$CFG_ACL_MODE" ]; then
@@ -420,7 +420,7 @@ load_uci_cfg() {
 safe_core_target_path() {
 	local p="${1:-$CFG_CORE_PATH}"
 	case "$p" in
-		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		/etc/prism/*|/usr/bin/*|/usr/sbin/*|/opt/*|/tmp/*)
 			printf '%s\n' "$p"
 			return 0
@@ -433,7 +433,7 @@ safe_profile_target_path() {
 	local p="${1:-}"
 	[ -n "$p" ] || p="${CFG_PROFILE:-/etc/prism/profiles/default.yaml}"
 	case "$p" in
-		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		/etc/prism/*)
 			printf '%s\n' "$p"
 			return 0
@@ -496,8 +496,11 @@ normalize_github_proxy() {
 		*) return 1 ;;
 	esac
 	case "$p" in
-		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		*[\'\"\\\$\`\;\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 	esac
+	if ! printf '%s\n' "$p" | grep -Eq '^https?://[^/?#]+'; then
+		return 1
+	fi
 	printf '%s\n' "$p"
 	return 0
 }
@@ -507,13 +510,13 @@ normalize_http_url() {
 	u="$(printf '%s' "$u" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 	[ -n "$u" ] || return 1
 	case "$u" in
-		http:*|https:*) ;;
+		http://*|https://*) ;;
 		*) return 1 ;;
 	esac
 	case "$u" in
-		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		*[\'\"\\\$\`\;\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 	esac
-	if ! printf '%s\n' "$u" | grep -Eq '^https?://[^/]+'; then
+	if ! printf '%s\n' "$u" | grep -Eq '^https?://[^/?#]+'; then
 		return 1
 	fi
 	printf '%s\n' "$u"
@@ -586,7 +589,7 @@ resolve_geox_urls() {
 	if custom_chn4="$(normalize_http_url "$CFG_CHN_URL" 2>/dev/null)"; then
 		EFF_CHN4_URL="$(apply_github_proxy "$proxy_clean" "$custom_chn4")"
 	fi
-	EFF_CHN6_URL="${_p}${_s}${_jsd}/gh/herrbischoff/country-ip-blocks@master/ipv6/cn.cidr"
+	EFF_CHN6_URL="${_p}${_s}${_jsd}/gh/mayaxcn/china-ip-list@master/chnroute_v6.txt"
 	if custom_chn6="$(normalize_http_url "$CFG_CHN6_URL" 2>/dev/null)"; then
 		EFF_CHN6_URL="$(apply_github_proxy "$proxy_clean" "$custom_chn6")"
 	fi
@@ -597,7 +600,7 @@ normalize_acl_cidr_token() {
 	raw="$(printf '%s' "$raw" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 	[ -n "$raw" ] || return 1
 	case "$raw" in
-		*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		*/*/*|/*|*/) return 1 ;;
 	esac
 	if printf '%s' "$raw" | grep -q ':'; then
@@ -762,8 +765,8 @@ fetch_url() {
 	case "$read_to" in ''|*[!0-9]*) read_to=90 ;; esac
 	rm -f "$out"
 	if command -v curl >/dev/null 2>&1; then
-		if curl --noproxy '*' --location --max-redirs 10 --fail --silent --show-error \
-			--connect-timeout 15 --max-time "$read_to" -A "$ua" "$url" -o "$out"; then
+		if curl --noproxy '*' --globoff --location --max-redirs 10 --fail --silent --show-error \
+			--connect-timeout 15 --max-time "$read_to" -A "$ua" -o "$out" -- "$url"; then
 			return 0
 		fi
 		rm -f "$out"
@@ -1260,7 +1263,7 @@ EOF
 	fi
 
 	printf '  nameserver-policy:\n' >> "$out"
-	printf '    "+.msftconnecttest.com,+.msftncsi.com,ntp.*.com,time.*.com":\n' >> "$out"
+	printf '    "+.msftconnecttest.com,+.msftncsi.com,+.connectivitycheck.gstatic.com,+.captive.apple.com,+.ntp.org,ntp.*.com,time.*.com,time.*.gov,time.*.apple.com,+.stun.l.google.com,stun.*.*,stun.*.*.*":\n' >> "$out"
 	if [ "$has_cndns" -gt 0 ]; then
 		config_list_foreach config cn_dns append_yaml_direct_policy_item "$out"
 	else
@@ -2024,6 +2027,8 @@ emit_prism_nft_file() {
 		printf 'table inet prism\ndelete table inet prism\n\ntable inet prism {\n'
 		printf '\tset local_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }\n\t}\n'
 		printf '\tset local_v6 {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { ::/128, ::1/128, fe80::/10, fd00::/8, ff00::/8 }\n\t}\n'
+		printf '\tset dynamic_direct_v4 {\n\t\ttype ipv4_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 30m\n\t}\n'
+		printf '\tset dynamic_direct_v6 {\n\t\ttype ipv6_addr\n\t\tsize 4096\n\t\tflags dynamic,timeout\n\t\ttimeout 30m\n\t}\n'
 
 		if [ -n "$ACL_LAN_V4" ]; then
 			printf '\tset acl_lan_v4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}\n' "$ACL_LAN_V4"
@@ -2088,9 +2093,23 @@ emit_prism_nft_file() {
 		fi
 
 		printf '\tchain raw_prerouting {\n\t\ttype filter hook prerouting priority raw; policy accept;\n'
-		printf '\t\tiifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+		printf '\t\tiifname "%s" counter notrack\n' "$CFG_TUN_DEV"
+		if [ "$eff_mode" = "hybrid" ] && [ "$CFG_MODE" != "direct" ]; then
+			printf '\t\tiifname { %s } ip daddr %s ip daddr != 198.18.0.0/30 meta l4proto tcp tcp dport != 53 counter notrack\n' "$lan_set" "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tiifname { %s } ip6 daddr %s ip6 daddr != fdfe:dcba:9876::/126 meta l4proto tcp tcp dport != 53 counter notrack\n' "$lan_set" "$CFG_FAKE6"
+			fi
+		fi
+		printf '\t}\n'
 		printf '\tchain raw_output {\n\t\ttype filter hook output priority raw; policy accept;\n'
-		printf '\t\toifname "%s" counter notrack\n\t}\n' "$CFG_TUN_DEV"
+		printf '\t\toifname "%s" counter notrack\n' "$CFG_TUN_DEV"
+		if [ "$eff_mode" = "hybrid" ] && [ "$CFG_MODE" != "direct" ]; then
+			printf '\t\tip saddr %s ip saddr != 198.18.0.0/30 meta l4proto tcp tcp sport != 53 counter notrack\n' "${CFG_FAKE4:-198.18.0.0/15}"
+			if [ "$CFG_IPV6" = "1" ] && [ -n "$CFG_FAKE6" ]; then
+				printf '\t\tip6 saddr %s ip6 saddr != fdfe:dcba:9876::/126 meta l4proto tcp tcp sport != 53 counter notrack\n' "$CFG_FAKE6"
+			fi
+		fi
+		printf '\t}\n'
 
 		printf '\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n'
 		printf '\t\tiifname != { %s } return\n' "$lan_set"
@@ -2143,18 +2162,23 @@ emit_prism_nft_file() {
 		elif [ "$ACL_EFF_WAN_MODE" = "whitelist" ]; then
 			printf '\t\tjump wan_wl_mangle\n'
 		fi
+		printf '\t\tct mark %s meta mark set %s accept\n' "$FWMARK_HEX" "$FWMARK_HEX"
 		if [ "$ACL_EFF_WAN_MODE" != "whitelist" ] && [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
 			[ -s "$CFG_STORAGE/cn_ipv4.txt" ] && printf '\t\tip daddr @cn_v4 return\n'
 			[ "$CFG_IPV6" = "1" ] && [ -s "$CFG_STORAGE/cn_ipv6.txt" ] && printf '\t\tip6 daddr @cn_v6 return\n'
+		fi
+		if [ "$ACL_EFF_WAN_MODE" != "whitelist" ] && [ "$CFG_MODE" != "global" ]; then
+			printf '\t\tip daddr @dynamic_direct_v4 return\n'
+			[ "$CFG_IPV6" = "1" ] && printf '\t\tip6 daddr @dynamic_direct_v6 return\n'
 		fi
 		if [ "$eff_mode" = "hybrid" ]; then
 			printf '\t\tmeta nfproto ipv4 meta l4proto tcp tproxy ip to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
 			if [ "$CFG_IPV6" = "1" ]; then
 				printf '\t\tmeta nfproto ipv6 meta l4proto tcp tproxy ip6 to :%s meta mark set %s accept\n' "$CFG_TPROXY_PORT" "$TPROXY_FWMARK_HEX"
 			fi
-			printf '\t\tmeta l4proto { udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+			printf '\t\tmeta l4proto { udp, icmp, ipv6-icmp } meta mark set %s ct mark set %s\n' "$FWMARK_HEX" "$FWMARK_HEX"
 		else
-			printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s\n' "$FWMARK_HEX"
+			printf '\t\tmeta l4proto { tcp, udp, icmp, ipv6-icmp } meta mark set %s ct mark set %s\n' "$FWMARK_HEX" "$FWMARK_HEX"
 		fi
 		printf '\t}\n'
 
@@ -2694,10 +2718,15 @@ cmd_update_sub() {
 		json_error "subscription URL is empty"
 		return 1
 	}
+	local sub_url=""
+	if ! sub_url="$(normalize_http_url "$CFG_SUB_URL")"; then
+		json_error "invalid subscription URL (must start with http:// or https://)"
+		return 1
+	fi
 	mkdir -p "$RUNTIME_DIR" "$(dirname "$CFG_PROFILE")"
 	local tmp="$RUNTIME_DIR/sub.dl.tmp.$$" fmt
 	fmt="$(detect_profile_format "$CFG_PROFILE")"
-	if ! fetch_url "$CFG_SUB_URL" "$tmp" "$CFG_SUB_UA"; then
+	if ! fetch_url "$sub_url" "$tmp" "$CFG_SUB_UA"; then
 		rm -f "$tmp"
 		json_error "download failed"
 		return 1
@@ -3001,9 +3030,8 @@ cmd_update_geodata() {
 	mkdir -p "$RUNTIME_DIR" "$CFG_STORAGE/geodata"
 
 	if [ "$CFG_CORE_TYPE" = "singbox" ] || [ "$req_mode" = "srs" ]; then
-		local srs_items="geoip-cn.srs|${EFF_SRS_GEOIP_URL} geosite-cn.srs|${EFF_SRS_GEOSITE_URL}"
 		local item name url tmp ok_cnt=0 fail_list="" geo_sz=0 site_sz=0
-		for item in $srs_items; do
+		for item in "geoip-cn.srs|${EFF_SRS_GEOIP_URL}" "geosite-cn.srs|${EFF_SRS_GEOSITE_URL}"; do
 			name="${item%%|*}"
 			url="${item#*|}"
 			tmp="$RUNTIME_DIR/${name}.tmp.$$"
@@ -3048,13 +3076,13 @@ cmd_update_geodata() {
 			"$RUNTIME_DIR/geoip.dat" "$RUNTIME_DIR/GeoIP.dat" "$RUNTIME_DIR/geoip-lite.metadb" 2>/dev/null || true
 	fi
 
-	local items="${EFF_GEOIP_FILE}|${EFF_GEOIP_URL}"
+	set -- "${EFF_GEOIP_FILE}|${EFF_GEOIP_URL}"
 	if [ "$req_mode" = "all" ] || [ -n "$CFG_GEOSITE_URL" ] || profile_uses_geosite "$CFG_PROFILE"; then
-		items="$items GeoSite.dat|${EFF_GEOSITE_URL}"
+		set -- "$@" "GeoSite.dat|${EFF_GEOSITE_URL}"
 	fi
 
 	local item name url tmp ok_cnt=0 fail_list="" geo_sz=0 site_sz=0
-	for item in $items; do
+	for item in "$@"; do
 		name="${item%%|*}"
 		url="${item#*|}"
 		tmp="$RUNTIME_DIR/${name}.tmp.$$"
@@ -4226,7 +4254,9 @@ cmd_diag() {
 	ip rule list 2>&1 | grep -E "lookup $RT_TABLE|pref $RT_PREF" || echo '(none)'
 	printf '\n--- nftables table inet prism ---\n'
 	if nft_table_exists prism; then
-		nft -t list table inet prism 2>&1 | head -n 40
+		nft -t list table inet prism 2>&1 | head -n 56
+		printf 'dynamic_direct_v4 elements: %s\n' "$(nft list set inet prism dynamic_direct_v4 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | wc -l | tr -d ' ')"
+		printf 'dynamic_direct_v6 elements: %s\n' "$(nft list set inet prism dynamic_direct_v6 2>/dev/null | grep -oE 'timeout [0-9]+' | wc -l | tr -d ' ')"
 	else
 		echo '(table inet prism not loaded)'
 	fi

@@ -45,7 +45,7 @@ safe_profile_path() {
 		esac
 	fi
 	case "$p" in
-		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[[:space:]]]*) return 1 ;;
+		''|*..*|*/|*[\'\"\\\$\`\;\&\|\<\>[:space:][:cntrl:]]*) return 1 ;;
 		/etc/prism/*) printf '%s\n' "$p"; return 0 ;;
 		*) return 1 ;;
 	esac

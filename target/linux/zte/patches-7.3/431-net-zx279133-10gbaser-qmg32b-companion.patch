@@ -41,7 +41,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	u8 primary_xmac_index;
  	u8 primary_hw_port;
  	struct zx279133_phys_port phys_ports[ZX279133_MAX_PHYS_PORTS];
-@@ -1624,6 +1633,8 @@
+@@ -1628,6 +1637,8 @@
  			    u16 vid, bool add);
  void zx279133_hardware_unprepare(struct zx279133_eth *eth);
  void zx279133_shutdown(struct zx279133_eth *eth);
@@ -52,7 +52,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  extern const struct zx279133_lan_service_ops zx279133_lan_service_ops;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -1451,6 +1451,13 @@
+@@ -1490,6 +1490,13 @@
  			eth->primary_hw_port = 6;
  		}
  	}
@@ -66,7 +66,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
  		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
  	zx279133_netdev_stats_init(&eth->pon_stats);
-@@ -1781,6 +1788,11 @@
+@@ -1820,6 +1827,11 @@
  	eth->phylink_config.mac_capabilities =
  		MAC_2500FD | MAC_1000FD |
  		MAC_100 | MAC_10;
@@ -78,7 +78,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	__set_bit(PHY_INTERFACE_MODE_2500BASEX,
  		  eth->phylink_config.supported_interfaces);
  	__set_bit(PHY_INTERFACE_MODE_SGMII,
-@@ -1872,9 +1884,13 @@
+@@ -1911,9 +1923,13 @@
  	ndev->vlan_features |= NETIF_F_RXCSUM;
  	ndev->hw_features |= NETIF_F_RXHASH;
  	ndev->features |= NETIF_F_RXHASH;
@@ -95,7 +95,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	ndev->min_mtu = ETH_MIN_MTU;
  	ndev->max_mtu = ZX279133_MAX_MTU;
  	ret = of_get_ethdev_address(dev->of_node, ndev);
-@@ -2039,6 +2055,11 @@
+@@ -2078,6 +2094,11 @@
  		return dev_err_probe(dev, ret,
  				     "failed to populate LAN child devices\n");
  
@@ -629,7 +629,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  	.ndo_stop		= zx279133_stop,
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -337,7 +337,8 @@
+@@ -340,7 +340,8 @@
  	u16 port = (word1 >> 16) & 0x3f;
  
  	if (eth->multi_port_mode)
@@ -639,7 +639,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  
  	if (lan_source)
  		return port == ZX279133_LAN_TX_PORT ||
-@@ -707,6 +708,10 @@
+@@ -734,6 +735,10 @@
  		u8 source_port = (word1 >> 16) & 0x3f;
  		u16 eth_proto;
  
@@ -650,7 +650,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		if ((source_port == 0) || source_port >= 32 ||
  		    !(ctx->lan_port_mask & BIT(source_port)) ||
  		    zx279133_is_pon_hw_port(eth, source_port) ||
-@@ -1125,7 +1130,8 @@
+@@ -1183,7 +1188,8 @@
  				is_short_wifi_trap = true;
  		}
  		if ((!is_short_wifi_trap && len < ETH_HLEN) ||
@@ -660,7 +660,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			zx279133_stats_rx_error(eth, ndev);
  			zx279133_stats_rx_length_error(eth, ndev);
  			goto reuse_buffer;
-@@ -1487,6 +1493,8 @@
+@@ -1547,6 +1553,8 @@
  				}
  			}
  
@@ -669,7 +669,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			if (source_port >= ZX279133_WIFI_VPORT_BASE &&
  			    source_port <= ZX279133_WIFI_VPORT_MAX) {
  				rx_ndev = zx279133_wifi_vport_ndev_rcu(
-@@ -1498,8 +1506,43 @@
+@@ -1558,8 +1566,43 @@
  				skb->zte_wifi_punted = 1;
  				zx279133_wifi_note_punt(eth, source_port);
  			} else if (eth->multi_port_mode) {
@@ -714,7 +714,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				} else if (source_port == 4) {
  					rx_ndev = eth->phys_ports[0].ndev;
  				} else if (source_port == 3) {
-@@ -1545,7 +1588,8 @@
+@@ -1605,7 +1648,8 @@
  					zx279133_idm_rx_prepare_dsa(skb, word1);
  				}
  			}
@@ -724,7 +724,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  			    zx279133_idm_rx_parsed(eth, word1, lan_source) &&
  			    zx279133_idm_rx_l4_valid(skb)) {
  				skb->ip_summed = CHECKSUM_UNNECESSARY;
-@@ -1554,7 +1598,7 @@
+@@ -1614,7 +1658,7 @@
  			/* The terminal PPU program marks only parsed transport tuples.
  			 * XDP may have changed that tuple before XDP_PASS delivery.
  			 */
@@ -733,7 +733,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
  				bool esp_valid = !l4_valid &&
-@@ -2301,6 +2345,7 @@
+@@ -2361,6 +2405,7 @@
  	if (!READ_ONCE(eth->tx_stopping) &&
  	    tx->pending < ZX279133_IDM_TX_DEPTH - 1) {
  		struct net_device *pon = READ_ONCE(eth->pon_ndev);
@@ -741,7 +741,7 @@ Boards without these DT properties see zero behavioral or ERAM/PPU change.
  		int p;
  
  		if (__netif_subqueue_stopped(eth->ndev, queue))
-@@ -2314,6 +2359,13 @@
+@@ -2374,6 +2419,13 @@
  		if (pon && queue < pon->num_tx_queues && netif_running(pon) &&
  		    __netif_subqueue_stopped(pon, queue))
  			netif_wake_subqueue(pon, queue);

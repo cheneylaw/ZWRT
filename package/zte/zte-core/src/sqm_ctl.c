@@ -2324,6 +2324,32 @@ static void append_app_limits_json(struct zc_buf *jb,
 		zc_uci_free(&local_doc);
 }
 
+static void sqm_sync_oaf_icons(bool en_oaf)
+{
+	if (en_oaf)
+		(void)zc_oaf_export_icons(NULL, NULL);
+	else
+		zc_oaf_remove_icons(NULL);
+}
+
+static void sqm_ensure_oaf_icons_ready(bool en_oaf,
+				       const struct zc_oaf_db_info *dbi)
+{
+	char dir_rel[384], sprite_path[512], apps_path[512];
+	const char *dir;
+
+	if (!en_oaf || !dbi || !dbi->valid || !dbi->has_icons)
+		return;
+	dir = zc_rel_path(ZTE_OAF_ICON_DIR_PATH, dir_rel, sizeof(dir_rel));
+	if (snprintf(sprite_path, sizeof(sprite_path), "%s/%s",
+		     dir, ZTE_OAF_ICON_SPRITE_NAME) >= (int)sizeof(sprite_path) ||
+	    snprintf(apps_path, sizeof(apps_path), "%s/%s",
+		     dir, ZTE_OAF_ICON_APPS_NAME) >= (int)sizeof(apps_path))
+		return;
+	if (access(sprite_path, R_OK) != 0 || access(apps_path, R_OK) != 0)
+		(void)zc_oaf_export_icons(NULL, NULL);
+}
+
 static int cmd_status_json(void)
 {
 	const uint32_t wl_cap = 128U;
@@ -2396,6 +2422,7 @@ static int cmd_status_json(void)
 		}
 		zc_uci_free(&uci_doc);
 	}
+	sqm_ensure_oaf_icons_ready(en_oaf_db, &dbi);
 	memcpy(uci_weights, weights, sizeof(uci_weights));
 
 	char wan_phys[16] = "";
@@ -2552,7 +2579,8 @@ static int cmd_status_json(void)
 		      "\"queue_split\":%s,\"profile\":\"%s\","
 		      "\"ds_bt_percent\":%u,\"ds_bulk_percent\":%u,"
 		      "\"oaf_db_present\":%s,\"oaf_db_valid\":%s,"
-		      "\"oaf_db_ver\":%u,\"oaf_db_size\":%llu,"
+		      "\"oaf_db_ver\":%u,\"oaf_db_size\":%llu,\"oaf_db_crc\":%u,"
+		      "\"oaf_db_icons\":%s,\"oaf_db_icon_bytes\":%u,"
 		      "\"oaf_db_apps\":%u,\"oaf_db_domains\":%u,\"oaf_db_sigs\":%u,"
 		      "\"oaf_db_enabled\":%s,\"custom_oaf_enabled\":%s,"
 		      "\"uci_weights\":[%u,%u,%u,%u,%u,%u,%u,%u]},",
@@ -2576,6 +2604,9 @@ static int cmd_status_json(void)
 		      dbi.valid ? "true" : "false",
 		      (unsigned int)dbi.ver,
 		      (unsigned long long)dbi.size,
+		      (unsigned int)dbi.crc,
+		      dbi.has_icons ? "true" : "false",
+		      (unsigned int)dbi.icon_bytes,
 		      (unsigned int)dbi.app_count,
 		      (unsigned int)dbi.domains,
 		      (unsigned int)dbi.sigs,
@@ -4309,8 +4340,11 @@ static int cmd_oaf_reload(void)
 		return 1;
 	}
 	const struct zc_uci_sec *wan = zc_uci_find_named(&doc, "wan", "wan");
+	bool en_oaf = true, en_cust = true;
 	if (wan)
 		sq_enabled = zc_uci_get_bool(wan, "enabled", false);
+	sqm_resolve_oaf_mode(wan, &en_oaf, &en_cust);
+	sqm_sync_oaf_icons(en_oaf);
 
 	char stamp_rel[384];
 	(void)unlink(zc_rel_path(SQM_APPLY_STAMP_PATH, stamp_rel, sizeof(stamp_rel)));
@@ -4350,10 +4384,10 @@ static int cmd_oaf_install(const char *src_path)
 		if (rc == -EBADMSG)
 			fprintf(stderr, "无效的 oaf.db：CRC32 校验失败（文件已损坏）\n");
 		else if (rc == -E2BIG)
-			fprintf(stderr, "无效的 oaf.db：体积超过 256 KiB 或记录数超过 16384 上限\n");
+			fprintf(stderr, "无效的 oaf.db：体积超过 512 KiB 或记录数超过 16384 上限\n");
 		else
 			fprintf(stderr,
-				"无效的 oaf.db：需为 ZOAF v1/v2 编译格式（请勿直接上传原始 feature3.0 .bin 或 .cfg 文本）\n");
+				"无效的 oaf.db：需为 ZOAF v1/v2/v3 编译格式（请勿直接上传原始 feature3.0 .bin 或 .cfg 文本）\n");
 		return 1;
 	}
 
@@ -4986,6 +5020,9 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 		return cmd_stop_policy();
 
 	const struct zc_uci_sec *wan = zc_uci_find_named(&doc, "wan", "wan");
+	bool en_oaf = true, en_cust = true;
+	sqm_resolve_oaf_mode(wan, &en_oaf, &en_cust);
+	sqm_sync_oaf_icons(en_oaf);
 	if (!wan || !zc_uci_get_bool(wan, "enabled", false)) {
 		(void)cmd_stop_policy();
 		reapply_saved_host_limits(&doc);
@@ -5032,8 +5069,6 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 
 	/* Build OAF rule bundle first to evaluate strict dual gating (enabled && profile!=balanced && total_oaf_rules > 0) */
 	bool profile_balanced = sqm_uci_profile_is_balanced(wan);
-	bool en_oaf = true, en_cust = true;
-	sqm_resolve_oaf_mode(wan, &en_oaf, &en_cust);
 
 	struct zc_buf oaf_cmd, dns_buf;
 	struct zc_oaf_load_stats oaf_st;

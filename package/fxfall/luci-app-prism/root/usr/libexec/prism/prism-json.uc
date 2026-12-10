@@ -837,63 +837,6 @@ if (!('geosite-cn' in ruleset_tags) && (file_nonempty(srs_geosite_runtime) || fi
 	push(ruleset_tags, 'geosite-cn');
 }
 
-// Assemble DNS rules after rule_sets so geosite-cn attachment is visible
-let fip_domains = [];
-let fip_suffixes = [];
-let fip_regexes = [];
-for (let pat in split_lines(getenv('PRISM_FAKEIP_FILTER') || ''))
-	classify_fakeip_pattern(pat, fip_domains, fip_suffixes, fip_regexes);
-
-if (bypass_cn && cfg_mode != 'global') {
-	add_unique_str(fip_suffixes, 'cn');
-	add_unique_str(fip_suffixes, 'china');
-}
-
-let dns_rules = [
-	{ clash_mode: 'direct', server: direct_dns_tag }
-];
-
-if (length(fip_domains) > 0 || length(fip_suffixes) > 0 || length(fip_regexes) > 0) {
-	let fip_bypass_rule = { server: direct_dns_tag };
-	if (length(fip_domains) > 0)
-		fip_bypass_rule.domain = fip_domains;
-	if (length(fip_suffixes) > 0)
-		fip_bypass_rule.domain_suffix = fip_suffixes;
-	if (length(fip_regexes) > 0)
-		fip_bypass_rule.domain_regex = fip_regexes;
-	push(dns_rules, fip_bypass_rule);
-}
-
-if (bypass_cn && cfg_mode != 'global' && ('geosite-cn' in ruleset_tags)) {
-	push(dns_rules, {
-		rule_set: [ 'geosite-cn' ],
-		server: direct_dns_tag
-	});
-}
-
-push(dns_rules, {
-	clash_mode: 'global',
-	query_type: [ 'A', 'AAAA' ],
-	server: 'dns-fakeip',
-	rewrite_ttl: 1
-});
-
-if (cfg_mode != 'direct') {
-	push(dns_rules, {
-		query_type: [ 'A', 'AAAA' ],
-		server: 'dns-fakeip',
-		rewrite_ttl: 1
-	});
-}
-
-let dns_obj = {
-	servers: dns_servers,
-	rules: dns_rules,
-	final: (cfg_mode == 'direct') ? direct_dns_tag : remote_dns_tag,
-	strategy: ipv6_en ? 'prefer_ipv4' : 'ipv4_only',
-	reverse_mapping: true
-};
-
 // 5. Route Rules (DNS hijack, Sniff, Clash Mode, Custom Rules, WAN ACL, User Rules, CN Bypass)
 let route_rules = [
 	{ inbound: [ 'dns-in' ], action: 'hijack-dns' }
@@ -1122,6 +1065,232 @@ let route_obj = {
 };
 if (length(rule_sets) > 0)
 	route_obj.rule_set = rule_sets;
+
+// 5b. Topological Order-Preserving DNS Rules (T-10)
+// Certify rule_set tags that contain domain rules (never pure-IP sets, which sing-box v1.14
+// rejects in non-legacy DNS rules without match_response).
+function headless_rules_have_non_ip(arr, depth) {
+	if (type(arr) != 'array' || depth > 6)
+		return false;
+	for (let hr in arr) {
+		if (type(hr) != 'object')
+			continue;
+		if (hr.type == 'logical' && type(hr.rules) == 'array') {
+			if (headless_rules_have_non_ip(hr.rules, depth + 1))
+				return true;
+			continue;
+		}
+		for (let hk in [ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex', 'query_type' ]) {
+			let hv = hr[hk];
+			if ((type(hv) == 'string' && hv != '') || (type(hv) == 'array' && length(hv) > 0))
+				return true;
+		}
+	}
+	return false;
+}
+
+function is_ip_only_ruleset_name(s) {
+	return match(lc(s || ''), /(^|[-_./])(geoip|ipcidr|ip[-_.]?cidr|cncidr)($|[-_./])/) != null;
+}
+
+let dns_ruleset_tags = {};
+for (let rs in rule_sets) {
+	if (type(rs) != 'object' || type(rs.tag) != 'string' || rs.tag == '')
+		continue;
+	let rtag = rs.tag;
+	let rstype = lc(rs.type || '');
+	let rsfmt = lc(rs.format || '');
+	if (rstype == 'inline') {
+		if (headless_rules_have_non_ip(rs.rules, 0))
+			dns_ruleset_tags[rtag] = true;
+		continue;
+	}
+	if (rstype == 'local' && rsfmt == 'source' && type(rs.path) == 'string' && file_nonempty(rs.path)) {
+		let rs_txt = fs.readfile(rs.path);
+		if (rs_txt != null) {
+			try {
+				let rs_doc = json(rs_txt);
+				if (type(rs_doc) == 'object' && headless_rules_have_non_ip(rs_doc.rules, 0))
+					dns_ruleset_tags[rtag] = true;
+			} catch (e) {}
+		}
+		continue;
+	}
+	let hint = lc(rtag + ' ' + (rs.url || '') + ' ' + (rs.path || ''));
+	if (!is_ip_only_ruleset_name(rtag) && !is_ip_only_ruleset_name(hint) &&
+	    (match(lc(rtag), /^geosite([-_.]|$)/) != null ||
+	     match(hint, /(sing-geosite|\/geosite\/|\/geosite[-_.])/) != null)) {
+		dns_ruleset_tags[rtag] = true;
+	}
+}
+
+if (type(src.dns) == 'object' && type(src.dns.rules) == 'array') {
+	for (let udr in src.dns.rules) {
+		if (type(udr) != 'object' || udr.match_response)
+			continue;
+		let urs = udr.rule_set;
+		let uarr = (type(urs) == 'array') ? urs : ((type(urs) == 'string') ? [ urs ] : []);
+		for (let ut in uarr) {
+			if (type(ut) == 'string' && (ut in ruleset_tags) && !is_ip_only_ruleset_name(ut))
+				dns_ruleset_tags[ut] = true;
+		}
+	}
+}
+
+function extract_dns_mirror_match(r) {
+	if (type(r) != 'object' || r.type == 'logical' || r.invert === true)
+		return null;
+	for (let k, v in r) {
+		if (k == 'domain' || k == 'domain_suffix' || k == 'domain_keyword' ||
+		    k == 'domain_regex' || k == 'rule_set' ||
+		    k == 'action' || k == 'outbound' || k == 'method' || k == 'no_drop')
+			continue;
+		return null;
+	}
+
+	let m = {};
+	let has_dom = false;
+	for (let dk in [ 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex' ]) {
+		if (!exists(r, dk))
+			continue;
+		let dv = r[dk];
+		if (type(dv) == 'string' && dv != '') {
+			m[dk] = [ dv ];
+			has_dom = true;
+		} else if (type(dv) == 'array' && length(dv) > 0) {
+			m[dk] = dv;
+			has_dom = true;
+		}
+	}
+
+	if (exists(r, 'rule_set')) {
+		let orig_rs = (type(r.rule_set) == 'array') ? r.rule_set :
+		              ((type(r.rule_set) == 'string' && r.rule_set != '') ? [ r.rule_set ] : []);
+		let safe_rs = [];
+		for (let rt in orig_rs) {
+			if (type(rt) == 'string' && exists(dns_ruleset_tags, rt))
+				add_unique_str(safe_rs, rt);
+		}
+		if (has_dom) {
+			if (length(safe_rs) != length(orig_rs))
+				return null;
+			if (length(safe_rs) > 0)
+				m.rule_set = safe_rs;
+		} else {
+			if (length(safe_rs) == 0)
+				return null;
+			m.rule_set = safe_rs;
+		}
+	}
+
+	if (!has_dom && !exists(m, 'rule_set'))
+		return null;
+	return m;
+}
+
+let fip_domains = [];
+let fip_suffixes = [];
+let fip_regexes = [];
+for (let pat in split_lines(getenv('PRISM_FAKEIP_FILTER') || ''))
+	classify_fakeip_pattern(pat, fip_domains, fip_suffixes, fip_regexes);
+
+if (bypass_cn && cfg_mode != 'global' && acl_wan_mode == 'whitelist') {
+	add_unique_str(fip_suffixes, 'cn');
+	add_unique_str(fip_suffixes, 'china');
+}
+
+let dns_rules = [
+	{ clash_mode: 'direct', server: direct_dns_tag }
+];
+
+if (length(fip_domains) > 0 || length(fip_suffixes) > 0 || length(fip_regexes) > 0) {
+	let fip_bypass_rule = { server: direct_dns_tag };
+	if (length(fip_domains) > 0)
+		fip_bypass_rule.domain = fip_domains;
+	if (length(fip_suffixes) > 0)
+		fip_bypass_rule.domain_suffix = fip_suffixes;
+	if (length(fip_regexes) > 0)
+		fip_bypass_rule.domain_regex = fip_regexes;
+	push(dns_rules, fip_bypass_rule);
+}
+
+push(dns_rules, {
+	clash_mode: 'global',
+	query_type: [ 'A', 'AAAA' ],
+	server: 'dns-fakeip',
+	rewrite_ttl: 1
+});
+push(dns_rules, {
+	clash_mode: 'global',
+	query_type: [ 'HTTPS', 'SVCB' ],
+	action: 'predefined',
+	rcode: 'NOERROR'
+});
+push(dns_rules, {
+	clash_mode: 'global',
+	server: remote_dns_tag
+});
+
+if (cfg_mode != 'direct') {
+	for (let rr in route_rules) {
+		let dm = extract_dns_mirror_match(rr);
+		if (!dm)
+			continue;
+
+		if (rr.action == 'reject' ||
+		    (type(rr.outbound) == 'string' && (rr.outbound in removed_block_tags))) {
+			let dr_rej = shallow_clone_obj(dm);
+			dr_rej.action = 'reject';
+			if (rr.method == 'drop')
+				dr_rej.method = 'drop';
+			push(dns_rules, dr_rej);
+			continue;
+		}
+
+		if ((!rr.action || rr.action == 'route') && type(rr.outbound) == 'string') {
+			if (exists(direct_tags, rr.outbound)) {
+				let dr_dir = shallow_clone_obj(dm);
+				dr_dir.server = direct_dns_tag;
+				push(dns_rules, dr_dir);
+			} else {
+				let dr_fip = shallow_clone_obj(dm);
+				dr_fip.query_type = [ 'A', 'AAAA' ];
+				dr_fip.server = 'dns-fakeip';
+				dr_fip.rewrite_ttl = 1;
+				push(dns_rules, dr_fip);
+
+				let dr_https = shallow_clone_obj(dm);
+				dr_https.query_type = [ 'HTTPS', 'SVCB' ];
+				dr_https.action = 'predefined';
+				dr_https.rcode = 'NOERROR';
+				push(dns_rules, dr_https);
+
+				let dr_rem = shallow_clone_obj(dm);
+				dr_rem.server = remote_dns_tag;
+				push(dns_rules, dr_rem);
+			}
+		}
+	}
+
+	push(dns_rules, {
+		query_type: [ 'A', 'AAAA' ],
+		server: 'dns-fakeip',
+		rewrite_ttl: 1
+	});
+	push(dns_rules, {
+		query_type: [ 'HTTPS', 'SVCB' ],
+		action: 'predefined',
+		rcode: 'NOERROR'
+	});
+}
+
+let dns_obj = {
+	servers: dns_servers,
+	rules: dns_rules,
+	final: (cfg_mode == 'direct') ? direct_dns_tag : remote_dns_tag,
+	strategy: ipv6_en ? 'prefer_ipv4' : 'ipv4_only',
+	reverse_mapping: true
+};
 
 // 6. Experimental (CacheFile + ClashAPI + preserve user debug / v2ray_api)
 let exp_obj = {};
