@@ -23,7 +23,7 @@ PKG_LICENSE:=GPL-2.0
 PKG_CONFIG_DEPENDS += \
 	CONFIG_SIGNED_PACKAGES CONFIG_TARGET_INIT_PATH CONFIG_TARGET_PREINIT_DISABLE_FAILSAFE \
 	CONFIG_NAND_SUPPORT \
-    CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615 \
+	CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615 \
 	CONFIG_LEGACY_SDCARD_SUPPORT \
 	CONFIG_EMMC_SUPPORT \
 	CONFIG_CLEAN_IPKG \
@@ -195,7 +195,7 @@ define Package/base-files/install
 	# G7615 uses a ZX279132 SoC despite sharing the zx279133 build subtarget.
 	# Correct the LuCI Target Platform string only for this device profile.
 	$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615)), \
-	    $(SED) "s#^DISTRIB_TARGET=.*#DISTRIB_TARGET='zte/zx279132'#" \
+		$(SED) "s#^DISTRIB_TARGET=.*#DISTRIB_TARGET='zte/zx279132'#" \
 			$(1)/etc/openwrt_release; \
 	)
 
