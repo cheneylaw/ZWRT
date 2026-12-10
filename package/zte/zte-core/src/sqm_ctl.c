@@ -2778,7 +2778,7 @@ static const char *audit_event_str(uint8_t ev)
 	}
 }
 
-static int cmd_hist_flush(bool force, bool emit_json)
+static int cmd_hist_flush(bool force, bool emit_json, bool if_active)
 {
 	struct zte_npu_sqm_mac_snap_req mreq;
 	struct zte_npu_sqm_mac_rec *macs = calloc(SQM_HIST_MAX_MACS, sizeof(*macs));
@@ -2809,18 +2809,24 @@ static int cmd_hist_flush(bool force, bool emit_json)
 	if (ltok < 0) {
 		rc = ltok;
 	} else {
-		memset(&mreq, 0, sizeof(mreq));
-		mreq.version = ZTE_NPU_CTL_VERSION;
-		mreq.max_macs = SQM_HIST_MAX_MACS;
-		mreq.macs_ptr = (uint64_t)(uintptr_t)macs;
+		char rel_hf[384];
+		if (if_active &&
+		    access(zc_rel_path(SQM_HIST_FLAG_PATH, rel_hf, sizeof(rel_hf)), F_OK) != 0) {
+			rc = 0;
+		} else {
+			memset(&mreq, 0, sizeof(mreq));
+			mreq.version = ZTE_NPU_CTL_VERSION;
+			mreq.max_macs = SQM_HIST_MAX_MACS;
+			mreq.macs_ptr = (uint64_t)(uintptr_t)macs;
 
-		uint32_t live_cnt = 0U;
-		if (zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SQM_MAC_SNAP, &mreq, false) == 0) {
-			live_cnt = mreq.out_macs <= SQM_HIST_MAX_MACS ?
-				   mreq.out_macs : SQM_HIST_MAX_MACS;
+			uint32_t live_cnt = 0U;
+			if (zc_npu_ctl_call(ZTE_NPU_CTL_IOC_SQM_MAC_SNAP, &mreq, false) == 0) {
+				live_cnt = mreq.out_macs <= SQM_HIST_MAX_MACS ?
+					   mreq.out_macs : SQM_HIST_MAX_MACS;
+			}
+			rc = sqm_hist_flush_live(macs, live_cnt, have_uci ? &doc : NULL,
+						 hist_lookup_hostname, &hctx, force, &wrote);
 		}
-		rc = sqm_hist_flush_live(macs, live_cnt, have_uci ? &doc : NULL,
-					 hist_lookup_hostname, &hctx, force, &wrote);
 		sqm_hist_lock_release(ltok);
 	}
 	if (emit_json)
@@ -4899,7 +4905,7 @@ static int cmd_stop_policy(void)
 
 	/* Hold hist lock across final flush + flag unlink to eliminate stop race */
 	int hlock = sqm_hist_lock_acquire();
-	(void)cmd_hist_flush(true, false);
+	(void)cmd_hist_flush(true, false, false);
 	(void)unlink(zc_rel_path(SQM_HIST_FLAG_PATH, rel_hf, sizeof(rel_hf)));
 	sqm_hist_lock_release(hlock);
 
@@ -6299,14 +6305,16 @@ int sqm_npu_ctl_main(int argc, char **argv)
 	} else if (!strcmp(sub, "mac-clear")) {
 		rc = cmd_mac_clear(argc, argv);
 	} else if (!strcmp(sub, "hist-flush")) {
-		bool force = false, quiet = false;
+		bool force = false, quiet = false, if_active = false;
 		for (int i = 2; i < argc; i++) {
 			if (!strcmp(argv[i], "--force"))
 				force = true;
 			else if (!strcmp(argv[i], "--quiet"))
 				quiet = true;
+			else if (!strcmp(argv[i], "--if-active"))
+				if_active = true;
 		}
-		rc = cmd_hist_flush(force, !quiet);
+		rc = cmd_hist_flush(force, !quiet, if_active);
 	} else if (!strcmp(sub, "hist-clear")) {
 		rc = cmd_hist_clear(argc, argv);
 	} else if (!strcmp(sub, "sync-mac-policy")) {

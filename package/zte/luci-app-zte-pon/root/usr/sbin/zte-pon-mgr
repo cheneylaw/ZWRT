@@ -840,7 +840,18 @@ load_bind_req() {
 	REQ_BRIDGE=""
 	REQ_SECTION=""
 
-	if [ "$#" -eq 0 ] && [ -f "$BIND_REQ_FILE" ] && [ ! -L "$BIND_REQ_FILE" ]; then
+	if [ "${1:-}" = "--stdin" ]; then
+		shift
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+				*=*)
+					key="${line%%=*}"
+					val="${line#*=}"
+					assign_bind_req_kv "$key" "$val"
+					;;
+			esac
+		done
+	elif [ "$#" -eq 0 ] && [ -f "$BIND_REQ_FILE" ] && [ ! -L "$BIND_REQ_FILE" ]; then
 		while IFS= read -r line || [ -n "$line" ]; do
 			case "$line" in
 				*=*)
@@ -1849,8 +1860,8 @@ cmd_bind_wan() {
 	local conflict_desc="" csec cvid b wan6_bound_json="false" wan6_dev_cur wan6_auto_cur wan6_dis_cur
 	local wan6_exists=0 wan6_active=0 wan6_follows_wan=0
 
-	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	load_bind_req "$@"
 
 	pon_dev="$(get_pon_dev)"
@@ -2114,8 +2125,8 @@ cmd_bind_iptv() {
 	local iptv_en eff_uvid="" eff_mvid="" check_vids="" cvid cdev
 	local wan_auto wan_dis wan_dev_cfg other_l3 managed_secs sec m_name other_br
 
-	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	load_bind_req "$@"
 
 	if ! detect_iptv_installed; then
@@ -2264,8 +2275,8 @@ cmd_bind_bridge() {
 	local b_vid b_lvid other_l3 other_br iptv_active_pon
 	local pair br_name created_bridges="" brif_dir wait_tries
 
-	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	load_bind_req "$@"
 
 	pon_dev="$(get_pon_dev)"
@@ -2642,12 +2653,13 @@ cmd_bind_bridge() {
 		uci set "network.zte_pon_br_${b_vid}=device"
 		uci set "network.zte_pon_br_${b_vid}.name=${br_name}"
 		uci set "network.zte_pon_br_${b_vid}.type=bridge"
+		uci set "network.zte_pon_br_${b_vid}.igmp_snooping=0"
+		uci set "network.zte_pon_br_${b_vid}.multicast_querier=0"
 		uci set "network.zte_pon_br_${b_vid}.bridge_empty=1"
 		uci set "network.zte_pon_br_${b_vid}.ipv6=0"
 		uci add_list "network.zte_pon_br_${b_vid}.ports=${pon_dev}.${b_vid}"
 
 		if [ "$b_vid" = "$REQ_VID" ] && [ -n "$mcast_vid" ]; then
-			uci set "network.zte_pon_br_${b_vid}.igmp_snooping=1"
 			uci set "network.zte_pon_v${b_vid}.isolate=1"
 			uci -q delete "network.zte_pon_m${mcast_vid}" 2>/dev/null || true
 			uci set "network.zte_pon_m${mcast_vid}=device"
@@ -2694,6 +2706,15 @@ cmd_bind_bridge() {
 	UCI_TX_ACTIVE=0
 
 	ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1 || true
+
+	for br_name in $created_bridges; do
+		if [ -d "/sys/class/net/${br_name}/bridge" ]; then
+			[ -w "/sys/class/net/${br_name}/bridge/multicast_snooping" ] && \
+				echo 0 > "/sys/class/net/${br_name}/bridge/multicast_snooping" 2>/dev/null || true
+			[ -w "/sys/class/net/${br_name}/bridge/multicast_querier" ] && \
+				echo 0 > "/sys/class/net/${br_name}/bridge/multicast_querier" 2>/dev/null || true
+		fi
+	done
 
 	if [ -n "$mcast_vid" ]; then
 		brif_dir="/sys/class/net/br-pon-${REQ_VID}/brif/${pon_dev}.${mcast_vid}"
@@ -2746,8 +2767,8 @@ cmd_bind_bridge() {
 cmd_unbind_bridge() {
 	local target_vid="" br_name=""
 
-	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	acquire_mgr_lock
+	[ "$#" -eq 0 ] && CLEAN_BIND_REQ=1
 	load_bind_req "$@"
 
 	if [ -n "$REQ_VID" ]; then
