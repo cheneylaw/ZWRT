@@ -41,6 +41,17 @@ case "$DISTRIB_TARGET" in
 	cpu_freq="$(awk '{printf("%.fMHz ", $0 / 1000)}' "$CPUFREQ_PATH"/policy*/cpuinfo_cur_freq | awk '$1=$1')" ;;
 "x86"/*)
 	cpu_freq="$(awk -F ': ' '/MHz/ {print $2}' "$CPUINFO_PATH" | head -n1)MHz" ;;
+"zte"/*)
+	if [ -e "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq" ]; then
+		cpu_freq="$(awk '{printf("%.fMHz", $0 / 1000)}' "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq")"
+	elif [ -r /proc/device-tree/cpus/cpu@0/clock-frequency ]; then
+		# ZX279132 uses a firmware-fixed CPU clock instead of cpufreq-dt.
+		# The DT property is a 32-bit big-endian frequency in Hz.
+		cpu_freq_hex="$(hexdump -v -e '4/1 "%02x"' /proc/device-tree/cpus/cpu@0/clock-frequency 2>/dev/null)"
+		[ "${#cpu_freq_hex}" -ne 8 ] || \
+			cpu_freq="$((0x${cpu_freq_hex} / 1000000))MHz"
+	fi
+	;;
 *)
 	[ ! -e "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq" ] || \
 		cpu_freq="$(awk '{printf("%.fMHz", $0 / 1000)}' "$CPUFREQ_PATH/policy0/cpuinfo_cur_freq")"
