@@ -50,25 +50,8 @@
 		};
 	};
 
-	thermal-zones {
-		soc-thermal {
-			thermal-sensors = <&pvt>;
-		};
-	};
-
-
 	soc {
-	    /* ZX279132 exposes the same PVT block and TOPCRM clocks as ZX279133. */
-		pvt: temperature-sensor@10e70000 {
-			compatible = "zte,zx279133-pvt";
-			reg = <0x0 0x10e70000 0x0 0x10000>;
-			clocks = <&topcrm ZX279133_TOPCRM_CLK_PVT_PCLK>,
-				 <&topcrm ZX279133_TOPCRM_CLK_TEMPSENSOR_WCLK>;
-			clock-names = "pclk", "wclk";
-			nvmem-cells = <&pvt_ttrim>;
-			nvmem-cell-names = "ttrim";
-			#thermal-sensor-cells = <0>;
-		};
+
 		/*
 		 * Fallback hardware metadata for zte-pon-tools (CU vid=57 / CT vid=141).
 		 * Keep vendor-neutral (no hardcoded optical_info_vendor) so BOSA
@@ -189,19 +172,6 @@
 			linux,code = <KEY_RFKILL>;
 			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
 			debounce-interval = <60>;
-		};
-	};
-};
-
-&efuse {
-	nvmem-layout {
-		compatible = "fixed-layout";
-		#address-cells = <1>;
-		#size-cells = <1>;
-
-		pvt_ttrim: calibration@44 {
-			reg = <0x44 0x4>;
-			bits = <10 5>;
 		};
 	};
 };
