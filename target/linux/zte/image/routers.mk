@@ -23,7 +23,8 @@ define Device/zte_zxslc-sr1010
   SUPPORTED_DEVICES := zte,zx279133-sr1010
   DEVICE_PACKAGES := $(ZTE_SR1010_COMMON_PACKAGES) \
 	zte-sr1010-shared-overlay \
-	luci-app-zte-fwslot luci-i18n-zte-fwslot-zh-cn
+	luci-app-zte-fwslot luci-i18n-zte-fwslot-zh-cn \
+	cpufreq luci-app-cpufreq luci-i18n-cpufreq-zh-cn
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sr1010-firmware
 endef
@@ -44,7 +45,8 @@ define Device/zte_zxslc-sr1010-max
   KERNEL_INITRAMFS = kernel-bin | lzma | fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL_SIZE := 16384k
   DEVICE_PACKAGES := $(ZTE_SR1010_COMMON_PACKAGES) \
-	mtd ubi-utils nand-utils
+	mtd ubi-utils nand-utils \
+	cpufreq luci-app-cpufreq luci-i18n-cpufreq-zh-cn
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef

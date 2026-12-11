@@ -25,7 +25,8 @@ define Device/zte_g7615av5
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	cpufreq luci-app-cpufreq luci-i18n-cpufreq-zh-cn
   SUPPORTED_DEVICES := zte,g7615av5 zte,zxhn-g7615av5
 endef
 TARGET_DEVICES += zte_g7615av5

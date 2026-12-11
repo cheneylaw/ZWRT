@@ -78,6 +78,8 @@ define Device/star_sg350h
   DEVICE_VENDOR := STAR
   DEVICE_MODEL := SG350H
   DEVICE_DTS := zx279133-star-sg350h
+  # 133 boards have a real cpufreq policy; keep the tuning UI on this device only
+  DEVICE_PACKAGES += cpufreq luci-app-cpufreq luci-i18n-cpufreq-zh-cn
   SUPPORTED_DEVICES += star,sg350h zte,sg351-sg350-v1.1 zte,zxslc-sg351-sg350-v1_1
 endef
 TARGET_DEVICES += star_sg350h
@@ -88,6 +90,7 @@ define Device/zte_f7005mv3
   DEVICE_MODEL := ZXHN F7005MV3
   DEVICE_DTS := zx279133-zte-f7005mv3
   KERNEL_SIZE := 16384k
+  DEVICE_PACKAGES += cpufreq luci-app-cpufreq luci-i18n-cpufreq-zh-cn
   SUPPORTED_DEVICES += zte,f7005mv3 zte,zxhn-f7005mv3
 endef
 TARGET_DEVICES += zte_f7005mv3
@@ -102,8 +105,9 @@ define Device/zte_g7615
   KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
   # ZX279132 has no cpufreq policy (CPU runs at a fixed rate), so the
   # "CPU performance tuning" LuCI page would be non-functional/misleading.
-  # Drop it for this 132 board only; real ZX279133 boards keep it.
-  DEFAULT_PACKAGES := $(filter-out cpufreq luci-app-cpufreq luci-i18n-cpufreq-zh-cn,$(DEFAULT_PACKAGES))
+  # The cpufreq packages are NOT added back here; they were moved out of the
+  # target-level DEFAULT_PACKAGES and are only added per-device on ZX279133
+  # boards (see star_sg350h / zte_f7005mv3 / g7615av5 / sr1010).
   DEVICE_PACKAGES += \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
