@@ -1,36 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * zte-pvt-diag - read-only, fault-safe probe of the ZX279132 sysctrl aperture.
+ * zte-pvt-diag - diagnose where the ZX279132 PVT block lives.
  *
  * The ZX279133 PVT sensor sits at 0x10e70000.  On ZX279132 that address does
- * not answer: the hwmon driver enables the PVT clocks, reads 0x10e70020 and
- * takes a synchronous external abort, which panics the box and reboots it in a
- * loop.  Before anybody tries another address there, this module answers the
- * two questions that matter, without any risk of a panic:
+ * not answer: the hwmon driver reads 0x10e70020 and the box dies.
  *
- *   1. which 4 KiB pages in the aperture actually answer a read, and
- *   2. what the first 64 bytes of the pages that do answer look like.
+ * Measured on a real G7615 (kernel 7.3.8, panic_on_oops=1, panic=3):
  *
- * Every probe goes through copy_from_kernel_nofault(), which has an exception
- * table entry: a synchronous external abort becomes -EFAULT instead of a
- * panic.  Nothing is written into the probe window at all.  The only writes are
- * the two documented TOPCRM clock gates (turn that off with enable_gates=0);
- * their original values are saved and restored on unload.
+ *   - 0x10e00000..0x10e4f000 reads back fine (80 pages, mixed content);
+ *   - 0x10e50000, 0x10e60000, 0x10e70000 each oops the kernel and reboot;
+ *   - copy_from_kernel_nofault() does NOT catch it -- a synchronous external
+ *     abort still oopses, so the "fault-safe" scan returns a reboot, never
+ *     -EFAULT.  That is why scanning is OFF by default now.
  *
- * Progress is appended to /root/pvt-scan.log and fsync'ed *before* each page is
- * touched, so if a page hangs the bus instead of aborting and the watchdog
- * reboots the box, the last line of that file names the page that did it.
+ * So this driver's useful work is on the clock side, which is safe: topcrm at
+ * 0x10e10000 is proven readable, and its gate registers are plain OR-to-enable
+ * clock gates.  probe_bits=1 reports which bits actually latch, and
+ * gate_set=/gate_mask= can turn on a specific bit; if it makes pvt_pclk go
+ * from "N" to "Y" in clk_summary, that is the real gate for this silicon.
  *
- * Optional, opt-in extras (both off by default):
- *   focus=<phys>     dump 0x100 bytes at an address you already know is readable
- *   convert=1        run one PVT temperature conversion at focus (THIS DOES
- *                    WRITE: CTRL/TRIM/CONFIG of that one page, nothing else).
- *                    Only use it after the scan proved the page answers.
+ * Scanning is still available (scan=1) but will reboot on the first unbacked
+ * page; the log is fsync'ed before each page so the culprit is recoverable.
  *
- * Usage:
- *   insmod zte-pvt-diag.ko
- *   cat /root/pvt-scan.log
- *   rmmod zte-pvt-diag
+ * Optional extra: focus=<phys> convert=1 runs one PVT conversion at an address
+ * already known to be readable (THIS WRITES: CTRL/TRIM/CONFIG of that page).
  */
 
 #include <linux/init.h>
@@ -64,6 +57,16 @@
 #define PVT_WCLK_GATE_REG	0x40
 #define PVT_WCLK_GATE_BIT	0
 
+/*
+ * Gate-control registers inside topcrm.  Only these may be written by the
+ * diagnostic: they are plain clock gates, so OR-ing a bit only ever turns a
+ * clock on.  0x00..0x10 are muxes and 0x80+ is the CPU PLL programming port --
+ * touching those could reprogram the CPU clock, so they are never written.
+ */
+static const u8 topcrm_gate_regs[] = {
+	0x30, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48,
+};
+
 /* PVT register layout, from the ZX279133 hwmon driver. */
 #define PVT_CTRL		0x00
 #define PVT_TRIM		0x04
@@ -80,6 +83,10 @@
 static unsigned long base = 0x10e00000UL;
 static unsigned long span = 0x80000UL;
 static bool enable_gates = true;
+static bool scan;
+static bool probe_bits;
+static unsigned long gate_set = 0xffffffffUL;
+static unsigned long gate_mask;
 static unsigned long focus;
 static bool convert;
 static char *log_path = DIAG_LOG;
@@ -87,12 +94,24 @@ static char *log_path = DIAG_LOG;
 module_param(base, ulong, 0444);
 module_param(span, ulong, 0444);
 module_param(enable_gates, bool, 0444);
+module_param(scan, bool, 0444);
+module_param(probe_bits, bool, 0444);
+module_param(gate_set, ulong, 0444);
+module_param(gate_mask, ulong, 0444);
 module_param(focus, ulong, 0444);
 module_param(convert, bool, 0444);
 module_param(log_path, charp, 0444);
 MODULE_PARM_DESC(base, "start of the physical window to probe (default 0x10e00000)");
 MODULE_PARM_DESC(span, "size of the window (default 0x80000)");
-MODULE_PARM_DESC(enable_gates, "enabling the two documented PVT clock gates first (default 1)");
+MODULE_PARM_DESC(enable_gates, "set the documented PVT gate bits first (default 1)");
+MODULE_PARM_DESC(scan, "walk the aperture page by page (default 0: OFF, an unbacked "
+		       "page oopses the kernel, copy_from_kernel_nofault does NOT catch "
+		       "the synchronous external abort on this SoC)");
+MODULE_PARM_DESC(probe_bits, "test every bit of each topcrm gate register for "
+			     "writability and log the bitmap (default 0)");
+MODULE_PARM_DESC(gate_set, "topcrm gate register (0x30/0x34/0x38/0x3c/0x40/0x44/0x48) "
+			   "to OR gate_mask into; default 0xffffffff = use enable_gates");
+MODULE_PARM_DESC(gate_mask, "bit mask OR'ed into gate_set register");
 MODULE_PARM_DESC(focus, "physical address to dump in full, 0 = off (default 0)");
 MODULE_PARM_DESC(convert, "run one PVT temperature conversion at focus= (default 0)");
 MODULE_PARM_DESC(log_path, "scan log, default /root/pvt-scan.log; use /tmp/... for RAM only");
@@ -100,6 +119,9 @@ MODULE_PARM_DESC(log_path, "scan log, default /root/pvt-scan.log; use /tmp/... f
 static struct file *diag_file;
 static u32 gate_old[2];
 static bool gate_touched;
+/* Extra gate register touched via gate_set=, restored by rmmod as well. */
+static u32 gate3_reg = 0xffffffffU;
+static u32 gate3_old;
 
 static __printf(1, 2) void diag_write(const char *fmt, ...)
 {
@@ -226,9 +248,57 @@ static void pvt_convert(void __iomem *p)
 	diag_write("convert: volt raw=%u -> %u mV", raw, volt);
 }
 
+/*
+ * Writability probe.  topcrm is the one 0x10e page we have proven readable on
+ * ZX279132, so poking its gate registers is safe: no access to an unbacked
+ * address, hence no oops.  For each bit we set it, read back, and clear it
+ * again, reporting a bitmap of bits that actually latch.
+ */
+static unsigned long probe_gate_bits(void __iomem *crm, u32 reg, const char *tag)
+{
+	unsigned long writable = 0;
+	u32 orig, now;
+	int bit;
+
+	orig = readl(crm + reg);
+
+	for (bit = 0; bit < 32; bit++) {
+		u32 mask = BIT(bit);
+
+		writel(orig | mask, crm + reg);
+		now = readl(crm + reg);
+		if (now & mask)
+			writable |= BIT(bit);
+		writel(orig, crm + reg);
+	}
+
+	now = readl(crm + reg);
+	diag_write("probe %s +0x%02x: orig=0x%08x writable=0x%08lx restored=0x%08x%s",
+		   tag, reg, orig, writable, now,
+		   now == orig ? "" : "  ** RESTORE FAILED **");
+
+	return writable;
+}
+
+static void dump_bit_set(const char *tag, unsigned long bits)
+{
+	char buf[96];
+	int bit, n = 0;
+
+	buf[0] = '\0';
+	for (bit = 0; bit < 32; bit++) {
+		if (!(bits & BIT(bit)))
+			continue;
+		n += scnprintf(buf + n, sizeof(buf) - n, "%s%d", n ? "," : "", bit);
+		if (n >= (int)sizeof(buf) - 8)
+			break;
+	}
+	diag_write("%s: %s", tag, n ? buf : "(none)");
+}
+
 static int __init pvt_diag_init(void)
 {
-	void __iomem *win, *crm, *fwin;
+	void __iomem *win = NULL, *crm, *fwin;
 	unsigned long off;
 	u32 v;
 	int ret, ok = 0, bad = 0;
@@ -240,31 +310,84 @@ static int __init pvt_diag_init(void)
 		diag_file = NULL;
 	}
 
-	diag_write("start base=0x%lx span=0x%lx gates=%d focus=0x%lx convert=%d",
-		   base, span, enable_gates, focus, convert);
+	diag_write("start base=0x%lx span=0x%lx gates=%d scan=%d probe_bits=%d "
+		   "focus=0x%lx convert=%d",
+		   base, span, enable_gates, scan, probe_bits, focus, convert);
 
-	if (enable_gates) {
+	if (enable_gates || probe_bits || gate_set != 0xffffffffUL) {
 		crm = ioremap(TOPCRM_PHYS, 0x1000);
 		if (!crm) {
 			diag_write("ioremap topcrm failed");
 		} else {
 			gate_old[0] = readl(crm + PVT_PCLK_GATE_REG);
 			gate_old[1] = readl(crm + PVT_WCLK_GATE_REG);
-			writel(gate_old[0] | BIT(PVT_PCLK_GATE_BIT),
-			       crm + PVT_PCLK_GATE_REG);
-			writel(gate_old[1] | BIT(PVT_WCLK_GATE_BIT),
-			       crm + PVT_WCLK_GATE_REG);
+
+			if (probe_bits) {
+				unsigned int i;
+
+				diag_write("probing topcrm gate registers (white list)");
+				for (i = 0; i < ARRAY_SIZE(topcrm_gate_regs); i++) {
+					u32 reg = topcrm_gate_regs[i];
+					unsigned long wr;
+
+					wr = probe_gate_bits(crm, reg, "gate");
+					dump_bit_set("  writable", wr);
+					dump_bit_set("  zero+writable",
+						     wr & ~readl(crm + reg));
+				}
+				diag_write("probe done; original values restored");
+			}
+
 			gate_touched = true;
-			diag_write("gate 0x%02x: 0x%08x -> 0x%08x",
-				   PVT_PCLK_GATE_REG, gate_old[0],
-				   readl(crm + PVT_PCLK_GATE_REG));
-			diag_write("gate 0x%02x: 0x%08x -> 0x%08x",
-				   PVT_WCLK_GATE_REG, gate_old[1],
-				   readl(crm + PVT_WCLK_GATE_REG));
+
+			if (gate_set != 0xffffffffUL) {
+				unsigned int i;
+				bool ok_reg = false;
+
+				for (i = 0; i < ARRAY_SIZE(topcrm_gate_regs); i++)
+					if (gate_set == topcrm_gate_regs[i])
+						ok_reg = true;
+
+				if (ok_reg) {
+					u32 old = readl(crm + gate_set);
+
+					writel(old | (u32)gate_mask, crm + gate_set);
+					diag_write("set +0x%02x: 0x%08x | 0x%08lx -> 0x%08x",
+						   (int)gate_set, old, gate_mask,
+						   readl(crm + gate_set));
+					/* remember the pre-write value for rmmod */
+					if (gate_set == PVT_PCLK_GATE_REG)
+						gate_old[0] = old;
+					else if (gate_set == PVT_WCLK_GATE_REG)
+						gate_old[1] = old;
+					else {
+						gate3_reg = (u32)gate_set;
+						gate3_old = old;
+					}
+				} else {
+					diag_write("gate_set 0x%lx not in gate white list, ignored",
+						   gate_set);
+				}
+			} else if (enable_gates && !probe_bits) {
+				writel(gate_old[0] | BIT(PVT_PCLK_GATE_BIT),
+				       crm + PVT_PCLK_GATE_REG);
+				writel(gate_old[1] | BIT(PVT_WCLK_GATE_BIT),
+				       crm + PVT_WCLK_GATE_REG);
+				diag_write("gate 0x%02x: 0x%08x -> 0x%08x",
+					   PVT_PCLK_GATE_REG, gate_old[0],
+					   readl(crm + PVT_PCLK_GATE_REG));
+				diag_write("gate 0x%02x: 0x%08x -> 0x%08x",
+					   PVT_WCLK_GATE_REG, gate_old[1],
+					   readl(crm + PVT_WCLK_GATE_REG));
+			}
+
 			iounmap(crm);
 			msleep(20);
 		}
 	}
+
+	if (!scan)
+		goto out;
 
 	win = ioremap(base, span);
 	if (!win) {
@@ -318,6 +441,12 @@ static void __exit pvt_diag_exit(void)
 		if (crm) {
 			writel(gate_old[0], crm + PVT_PCLK_GATE_REG);
 			writel(gate_old[1], crm + PVT_WCLK_GATE_REG);
+			if (gate3_reg != 0xffffffffU) {
+				writel(gate3_old, crm + gate3_reg);
+				pr_info("zte-pvt-diag: restored +0x%02x = 0x%08x\n",
+					gate3_reg, gate3_old);
+				gate3_reg = 0xffffffffU;
+			}
 			iounmap(crm);
 		}
 		gate_touched = false;
@@ -334,5 +463,5 @@ static void __exit pvt_diag_exit(void)
 module_init(pvt_diag_init);
 module_exit(pvt_diag_exit);
 
-MODULE_DESCRIPTION("Read-only fault-safe probe of the ZX279132 PVT aperture");
+MODULE_DESCRIPTION("ZX279132 PVT locator: topcrm gate-bit probing + optional aperture scan");
 MODULE_LICENSE("GPL");
