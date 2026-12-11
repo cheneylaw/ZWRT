@@ -32,17 +32,21 @@ case "$DISTRIB_TARGET" in
 	cpu_cores="$(grep -c "processor" "$CPUINFO_PATH")" ;;
 esac
 
-# ZX279132 hands the CPU over to Linux at a fixed rate and ships no cpufreq
-# policy, so fall back to the clock framework (debugfs) and finally to the rate
-# declared in the device tree instead of printing nothing.
+# ZX279132 hands the CPU over to Linux at a fixed rate and ships no usable
+# cpufreq policy.  a53_mclk is a read-only mux that always reports 0, so read
+# the fixed PLL clock a53_fixed_1100m from debugfs; fall back to the device
+# tree clock-frequency (a big-endian u32) via hexdump, which is present in the
+# minimal busybox here (od is not).  This way the overview never prints an
+# empty or "0MHz" CPU frequency.
 zte_cpu_freq() {
 	local hz
 
 	hz="$(awk '$1 > 0 {printf("%.0fMHz", $1 / 1000000)}' \
-		"/sys/kernel/debug/clk/a53_mclk/clk_rate" 2>"/dev/null")"
+		"/sys/kernel/debug/clk/a53_fixed_1100m/clk_rate" 2>"/dev/null")"
 	if [ -z "${hz}" ]; then
-		# clock-frequency is a big-endian u32; od prints its bytes in order.
-		hz="$(od -An -N4 -tx1 \
+		# clock-frequency is a big-endian u32; hexdump -An -tx1 prints its
+		# four bytes in order (41 90 ab 00 = 1100 MHz).
+		hz="$(hexdump -An -tx1 -N4 \
 			"/proc/device-tree/cpus/cpu@0/clock-frequency" 2>"/dev/null" | \
 			tr -d ' \n')"
 		[ -z "${hz}" ] || hz="$(( 0x${hz} / 1000000 ))MHz"
@@ -86,7 +90,11 @@ case "$DISTRIB_TARGET" in
 	;;
 "zte"/*)
 	for hw in /sys/class/hwmon/hwmon*; do
-		[ "$(cat "$hw/name" 2>"/dev/null")" = "zx279133_pvt" ] || continue
+		hwname="$(cat "$hw/name" 2>"/dev/null")"
+		case "$hwname" in
+		zx279132_pvt|zx279133_pvt) ;;
+		*) continue ;;
+		esac
 		cpu_temp="$(awk '{printf("%.1f°C", $0 / 1000)}' "$hw/temp1_input" 2>"/dev/null")"
 	done
 	;;

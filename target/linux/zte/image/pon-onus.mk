@@ -100,6 +100,10 @@ define Device/zte_g7615
   DEVICE_DTS_CONFIG := conf@132SG
   KERNEL_INITRAMFS = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
   KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+  # ZX279132 has no cpufreq policy (CPU runs at a fixed rate), so the
+  # "CPU performance tuning" LuCI page would be non-functional/misleading.
+  # Drop it for this 132 board only; real ZX279133 boards keep it.
+  DEFAULT_PACKAGES := $(filter-out cpufreq luci-app-cpufreq luci-i18n-cpufreq-zh-cn,$(DEFAULT_PACKAGES))
   DEVICE_PACKAGES += \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
