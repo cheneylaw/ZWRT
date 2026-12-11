@@ -1,5 +1,27 @@
 # zte-pvt-diag
 
+> **2026-12-11 更新：PVT 已找到，温度已可用。**
+>
+> ZX279132 的 PVT **不在** `0x10e70000`（那是 ZX279133 的地址，132 上读它会
+> synchronous external abort，连原厂 u-boot 都读不了），而在 **`0x00600100`**：
+>
+> ```
+> +0x00 ctrl1   +0x04 data1   ← 温度，raw = data & 0xFFF，bit12 = 完成
+> +0x08 ctrl2   +0x0c data2
+> +0x10 ctrl3   +0x14 data3
+> +0x18 ctrl4   +0x1c data4
+> ```
+>
+> 采样：写 `ctrl = 0x307` → 轮询 data 的 bit12 → 取低 12 位。
+> 校准：efuse `0x14f11044`，T25 = bit[11:0]（25℃ 时的码值），T75 = bit[23:12]。
+> 实测 T25 = `0xadb`(2747)，raw 2828 → 46℃，斜率约 3.86 LSB/℃（259 m℃/LSB）。
+>
+> 本模块默认 `pvt132=1`，注册 hwmon，`/sys/class/hwmon/*/temp1_input`
+> 即为 CPU 温度（毫摄氏度）。参数 `pvt132_base` / `pvt132_t25` /
+> `pvt132_mc_per_lsb` 可现场微调。
+>
+> 下面关于 `0x10e` 段的记录保留作为排查过程与反向证据。
+
 ZX279132 的 PVT 温感定位工具。**默认只读 topcrm，不扫地址。**&#8203;
 
 ## 实机结论（2026-12-11，G7615 / r38662）

@@ -41,6 +41,10 @@
 #include <linux/delay.h>
 #include <linux/math64.h>
 #include <linux/bits.h>
+#include <linux/hwmon.h>
+#include <linux/jiffies.h>
+#include <linux/mutex.h>
+#include <linux/platform_device.h>
 
 #if defined(__has_include)
 # if __has_include(<linux/sprintf.h>)
@@ -296,6 +300,219 @@ static void dump_bit_set(const char *tag, unsigned long bits)
 	diag_write("%s: %s", tag, n ? buf : "(none)");
 }
 
+/* ================================================================== *
+ * ZX279132 PVT -- the real thing, found 2026-12-11 at 0x00600100.
+ *
+ * ZX279133 puts its PVT at 0x10e70000; ZX279132 does NOT (that address
+ * raises a synchronous external abort even from the vendor u-boot).  The
+ * ZX279132 block lives in the low register window instead:
+ *
+ *   +0x00 ctrl1   +0x04 data1   <- temperature, raw = data & 0xFFF
+ *   +0x08 ctrl2   +0x0c data2
+ *   +0x10 ctrl3   +0x14 data3
+ *   +0x18 ctrl4   +0x1c data4
+ *
+ * The vendor u-boot (U-Boot 2016.01-rc3, TEXT_BASE 0x88000000) drives it by
+ * writing ctrl = 0x307 ((ch1 << 3) | 0x307), polling BIT(12) of data and
+ * taking the low 12 bits.  Calibration comes from efuse 0x14f11044:
+ * T25 = bits[11:0] (the raw code seen at 25 C), T75 = bits[23:12].
+ *
+ * Measured on a G7615: T25 = 0xadb (2747), raw 2828 -> 46 C, slope ~3.86
+ * LSB/C, i.e. ~259 mC per LSB.
+ * ================================================================== */
+#define PVT132_BASE		0x00600100UL
+#define PVT132_CTRL		0x00
+#define PVT132_DATA		0x04
+#define PVT132_START_CH1	0x307
+#define PVT132_DONE		BIT(12)
+#define PVT132_RAW_MASK		GENMASK(11, 0)
+#define PVT132_T25_DEFAULT	0xadb
+
+static bool pvt132 = true;
+static unsigned long pvt132_base = PVT132_BASE;
+static unsigned long pvt132_t25 = PVT132_T25_DEFAULT;
+static unsigned long pvt132_mc_per_lsb = 259;
+
+module_param(pvt132, bool, 0644);
+module_param(pvt132_base, ulong, 0444);
+module_param(pvt132_t25, ulong, 0444);
+module_param(pvt132_mc_per_lsb, ulong, 0444);
+MODULE_PARM_DESC(pvt132, "expose the ZX279132 PVT sensor via hwmon (default 1)");
+MODULE_PARM_DESC(pvt132_base, "PVT register base (default 0x00600100)");
+MODULE_PARM_DESC(pvt132_t25, "efuse T25 raw code at 25 C (default 0xadb)");
+MODULE_PARM_DESC(pvt132_mc_per_lsb, "millidegrees per raw LSB (default 259)");
+
+static void __iomem *pvt132_regs;
+static struct platform_device *pvt132_pdev;
+static struct device *pvt132_hwmon;
+static DEFINE_MUTEX(pvt132_lock);
+static long pvt132_cached_mc;
+static unsigned long pvt132_stamp;
+
+/* One conversion on channel 1. */
+static int pvt132_sample(u32 *raw)
+{
+	u32 v;
+	int i;
+
+	if (!pvt132_regs)
+		return -ENODEV;
+
+	writel(0, pvt132_regs + PVT132_CTRL);
+	udelay(200);
+	writel(PVT132_START_CH1, pvt132_regs + PVT132_CTRL);
+
+	for (i = 0; i < 100; i++) {
+		v = readl(pvt132_regs + PVT132_DATA);
+		if (v & PVT132_DONE) {
+			*raw = v & PVT132_RAW_MASK;
+			return 0;
+		}
+		usleep_range(1000, 2000);
+	}
+
+	*raw = readl(pvt132_regs + PVT132_DATA) & PVT132_RAW_MASK;
+	return -ETIMEDOUT;
+}
+
+static long pvt132_to_mc(u32 raw)
+{
+	long d = (long)raw - (long)pvt132_t25;
+
+	return 25000 + d * (long)pvt132_mc_per_lsb;
+}
+
+/* Cache for half a second: a conversion costs ~10 ms. */
+static int pvt132_cached(long *mc)
+{
+	u32 raw = 0;
+	int ret = 0;
+
+	mutex_lock(&pvt132_lock);
+	if (pvt132_stamp && time_before(jiffies, pvt132_stamp + HZ / 2)) {
+		*mc = pvt132_cached_mc;
+		goto out;
+	}
+
+	ret = pvt132_sample(&raw);
+	if (!ret) {
+		pvt132_cached_mc = pvt132_to_mc(raw);
+		pvt132_stamp = jiffies;
+		*mc = pvt132_cached_mc;
+	}
+out:
+	mutex_unlock(&pvt132_lock);
+	return ret;
+}
+
+static umode_t pvt132_is_visible(const void *data, enum hwmon_sensor_types type,
+				 u32 attr, int channel)
+{
+	return type == hwmon_temp ? 0444 : 0;
+}
+
+static int pvt132_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	long mc;
+	int ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input)
+		return -EOPNOTSUPP;
+
+	ret = pvt132_cached(&mc);
+	if (ret)
+		return ret;
+
+	*val = mc;
+	return 0;
+}
+
+static const struct hwmon_ops pvt132_hwmon_ops = {
+	.is_visible = pvt132_is_visible,
+	.read = pvt132_hwmon_read,
+};
+
+static const struct hwmon_channel_info * const pvt132_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+	NULL
+};
+
+static const struct hwmon_chip_info pvt132_chip_info = {
+	.ops = &pvt132_hwmon_ops,
+	.info = pvt132_hwmon_info,
+};
+
+/* The sensor only answers once its working clock is ungated. */
+static void pvt132_clock_on(void)
+{
+	void __iomem *crm = ioremap(TOPCRM_PHYS, 0x1000);
+
+	if (!crm)
+		return;
+
+	writel(readl(crm + PVT_WCLK_GATE_REG) | BIT(PVT_WCLK_GATE_BIT),
+	       crm + PVT_WCLK_GATE_REG);
+	iounmap(crm);
+}
+
+static void pvt132_probe(void)
+{
+	u32 raw = 0;
+	int ret;
+
+	if (!pvt132)
+		return;
+
+	pvt132_clock_on();
+
+	pvt132_regs = ioremap(pvt132_base & PAGE_MASK, PAGE_SIZE);
+	if (!pvt132_regs) {
+		pr_err("zte-pvt-diag: ioremap 0x%lx failed\n", pvt132_base);
+		return;
+	}
+
+	ret = pvt132_sample(&raw);
+	pr_info("zte-pvt-diag: pvt@0x%lx raw=%u%s -> %ld mC (t25=%lu, %lu mC/LSB)\n",
+		pvt132_base, raw, ret ? " (timeout)" : "",
+		pvt132_to_mc(raw), pvt132_t25, pvt132_mc_per_lsb);
+
+	pvt132_pdev = platform_device_register_simple("zx279132-pvt", -1,
+						     NULL, 0);
+	if (IS_ERR(pvt132_pdev)) {
+		pr_err("zte-pvt-diag: platform_device failed (%ld)\n",
+		       PTR_ERR(pvt132_pdev));
+		pvt132_pdev = NULL;
+		return;
+	}
+
+	pvt132_hwmon = hwmon_device_register_with_info(&pvt132_pdev->dev,
+						      "zx279132_pvt", NULL,
+						      &pvt132_chip_info, NULL);
+	if (IS_ERR(pvt132_hwmon)) {
+		pr_err("zte-pvt-diag: hwmon register failed (%ld)\n",
+		       PTR_ERR(pvt132_hwmon));
+		pvt132_hwmon = NULL;
+	}
+}
+
+static void pvt132_remove(void)
+{
+	if (!IS_ERR_OR_NULL(pvt132_hwmon))
+		hwmon_device_unregister(pvt132_hwmon);
+	pvt132_hwmon = NULL;
+
+	if (pvt132_pdev) {
+		platform_device_unregister(pvt132_pdev);
+		pvt132_pdev = NULL;
+	}
+
+	if (pvt132_regs) {
+		iounmap(pvt132_regs);
+		pvt132_regs = NULL;
+	}
+}
+
 static int __init pvt_diag_init(void)
 {
 	void __iomem *win = NULL, *crm, *fwin;
@@ -430,11 +647,15 @@ out:
 		}
 	}
 
+	pvt132_probe();
+
 	return 0;
 }
 
 static void __exit pvt_diag_exit(void)
 {
+	pvt132_remove();
+
 	if (gate_touched) {
 		void __iomem *crm = ioremap(TOPCRM_PHYS, 0x1000);
 
