@@ -317,8 +317,8 @@ static void dump_bit_set(const char *tag, unsigned long bits)
  * taking the low 12 bits.  Calibration comes from efuse 0x14f11044:
  * T25 = bits[11:0] (the raw code seen at 25 C), T75 = bits[23:12].
  *
- * Measured on a G7615: T25 = 0xadb (2747), raw 2828 -> 46 C, slope ~3.86
- * LSB/C, i.e. ~259 mC per LSB.
+ * Measured on a G7615: T25 = 0xadb (2779), raw 2828 -> 46 C, i.e. ~2.33
+ * LSB/C or ~429 mC per LSB.
  * ================================================================== */
 #define PVT132_BASE		0x00600100UL
 #define PVT132_CTRL		0x00
@@ -331,47 +331,70 @@ static void dump_bit_set(const char *tag, unsigned long bits)
 static bool pvt132 = true;
 static unsigned long pvt132_base = PVT132_BASE;
 static unsigned long pvt132_t25 = PVT132_T25_DEFAULT;
-static unsigned long pvt132_mc_per_lsb = 259;
+static unsigned long pvt132_mc_per_lsb = 429;
+static unsigned long pvt132_ctrl = PVT132_START_CH1;
+static unsigned long pvt132_delay_ms = 10;
+static unsigned long pvt132_ready_bit = 12;
+static unsigned long pvt132_wait_ms = 200;
 
 module_param(pvt132, bool, 0644);
 module_param(pvt132_base, ulong, 0444);
 module_param(pvt132_t25, ulong, 0444);
 module_param(pvt132_mc_per_lsb, ulong, 0444);
+module_param(pvt132_ctrl, ulong, 0444);
+module_param(pvt132_delay_ms, ulong, 0444);
+module_param(pvt132_ready_bit, ulong, 0444);
+module_param(pvt132_wait_ms, ulong, 0444);
 MODULE_PARM_DESC(pvt132, "expose the ZX279132 PVT sensor via hwmon (default 1)");
-MODULE_PARM_DESC(pvt132_base, "PVT register base (default 0x00600100)");
-MODULE_PARM_DESC(pvt132_t25, "efuse T25 raw code at 25 C (default 0xadb)");
-MODULE_PARM_DESC(pvt132_mc_per_lsb, "millidegrees per raw LSB (default 259)");
+MODULE_PARM_DESC(pvt132_base, "PVT channel-1 register base (default 0x00600100)");
+MODULE_PARM_DESC(pvt132_t25, "efuse T25 raw code at 25 C (default 0xadb = 2779)");
+MODULE_PARM_DESC(pvt132_mc_per_lsb, "millidegrees per raw LSB (default 429)");
+MODULE_PARM_DESC(pvt132_ctrl, "value written to start a conversion (default 0x307)");
+MODULE_PARM_DESC(pvt132_delay_ms, "settle delay after ctrl=0, in ms (default 10)");
+MODULE_PARM_DESC(pvt132_ready_bit, "done bit in the data register (default 12)");
+MODULE_PARM_DESC(pvt132_wait_ms, "conversion timeout in ms (default 200)");
 
-static void __iomem *pvt132_regs;
+static void __iomem *pvt132_page;	/* page mapping */
+static void __iomem *pvt132_regs;	/* page + in-page offset */
 static struct platform_device *pvt132_pdev;
 static struct device *pvt132_hwmon;
 static DEFINE_MUTEX(pvt132_lock);
 static long pvt132_cached_mc;
 static unsigned long pvt132_stamp;
 
-/* One conversion on channel 1. */
+/* One conversion on channel 1.  Best effort: even on timeout the raw value
+ * that sits in the data register is returned, because a late-but-valid
+ * conversion is still worth reporting. */
 static int pvt132_sample(u32 *raw)
 {
 	u32 v;
-	int i;
+	unsigned long waited = 0;
+	int i, loops;
 
 	if (!pvt132_regs)
 		return -ENODEV;
 
 	writel(0, pvt132_regs + PVT132_CTRL);
-	udelay(200);
-	writel(PVT132_START_CH1, pvt132_regs + PVT132_CTRL);
+	if (pvt132_delay_ms)
+		msleep(pvt132_delay_ms);
 
-	for (i = 0; i < 100; i++) {
+	writel((u32)pvt132_ctrl, pvt132_regs + PVT132_CTRL);
+
+	loops = (int)(pvt132_wait_ms * 1000 / 2000) + 1;
+	for (i = 0; i < loops; i++) {
 		v = readl(pvt132_regs + PVT132_DATA);
-		if (v & PVT132_DONE) {
+		if (v & BIT(pvt132_ready_bit)) {
 			*raw = v & PVT132_RAW_MASK;
 			return 0;
 		}
 		usleep_range(1000, 2000);
+		waited += 2;
 	}
 
-	*raw = readl(pvt132_regs + PVT132_DATA) & PVT132_RAW_MASK;
+	v = readl(pvt132_regs + PVT132_DATA);
+	*raw = v & PVT132_RAW_MASK;
+	pr_info("zte-pvt-diag: conversion timeout after %lums, ctrl=0x%08x data=0x%08x\n",
+		waited, readl(pvt132_regs + PVT132_CTRL), v);
 	return -ETIMEDOUT;
 }
 
@@ -395,10 +418,13 @@ static int pvt132_cached(long *mc)
 	}
 
 	ret = pvt132_sample(&raw);
-	if (!ret) {
+	/* A timed-out conversion that still produced a plausible code is
+	 * better than nothing: report it instead of failing the read. */
+	if (!ret || raw) {
 		pvt132_cached_mc = pvt132_to_mc(raw);
 		pvt132_stamp = jiffies;
 		*mc = pvt132_cached_mc;
+		ret = 0;
 	}
 out:
 	mutex_unlock(&pvt132_lock);
@@ -466,15 +492,18 @@ static void pvt132_probe(void)
 
 	pvt132_clock_on();
 
-	pvt132_regs = ioremap(pvt132_base & PAGE_MASK, PAGE_SIZE);
-	if (!pvt132_regs) {
+	/* Map the page and step to the in-page offset: 0x00600100 is *not*
+	 * page aligned, and writing to 0x00600000 does nothing. */
+	pvt132_page = ioremap(pvt132_base & PAGE_MASK, PAGE_SIZE);
+	if (!pvt132_page) {
 		pr_err("zte-pvt-diag: ioremap 0x%lx failed\n", pvt132_base);
 		return;
 	}
+	pvt132_regs = pvt132_page + (pvt132_base & ~PAGE_MASK);
 
 	ret = pvt132_sample(&raw);
-	pr_info("zte-pvt-diag: pvt@0x%lx raw=%u%s -> %ld mC (t25=%lu, %lu mC/LSB)\n",
-		pvt132_base, raw, ret ? " (timeout)" : "",
+	pr_info("zte-pvt-diag: pvt@0x%lx ctrl=0x%lx raw=%u%s -> %ld mC (t25=%lu, %lu mC/LSB)\n",
+		pvt132_base, pvt132_ctrl, raw, ret ? " (timeout)" : "",
 		pvt132_to_mc(raw), pvt132_t25, pvt132_mc_per_lsb);
 
 	pvt132_pdev = platform_device_register_simple("zx279132-pvt", -1,
@@ -508,7 +537,8 @@ static void pvt132_remove(void)
 	}
 
 	if (pvt132_regs) {
-		iounmap(pvt132_regs);
+		iounmap(pvt132_page);
+		pvt132_page = NULL;
 		pvt132_regs = NULL;
 	}
 }
