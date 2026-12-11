@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# The zte/zx279133 target image is shared by ZX279132 boards (ZTE ZXHN G7615
+# HW v1.x, project-132SG) and real ZX279133 boards, so the build stamps
+# OPENWRT_BOARD="zte/zx279133" into /usr/lib/os-release and
+# DISTRIB_TARGET='zte/zx279133' into /etc/openwrt_release.  procd reports that
+# string as ubus system.board->release.target and LuCI prints it as
+# "Target Platform" / "目标平台", which makes a ZX279132 box claim to be a
+# ZX279133 SoC.  Correct the SoC half from the device tree so every board
+# reports the chip it actually runs on; the zte/ prefix is kept because the
+# target, its kernel and its package set are still shared.
+#
+# procd re-reads /usr/lib/os-release on every system.board call, so the new
+# value shows up without a reboot.
+
+[ -r /proc/device-tree/compatible ] || exit 0
+
+compatible="$(tr -d '\000' < /proc/device-tree/compatible)"
+
+case "${compatible}" in
+*zte,zx279132*) soc="zx279132" ;;
+*zte,zx279133*) soc="zx279133" ;;
+*) exit 0 ;;
+esac
+
+[ -f /usr/lib/os-release ] && \
+	sed -i "s|^OPENWRT_BOARD=.*|OPENWRT_BOARD=\"zte/${soc}\"|" /usr/lib/os-release
+
+[ -f /etc/openwrt_release ] && \
+	sed -i "s|^DISTRIB_TARGET=.*|DISTRIB_TARGET='zte/${soc}'|" /etc/openwrt_release
+
+exit 0
