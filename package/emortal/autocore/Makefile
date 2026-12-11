@@ -43,6 +43,9 @@ endif
 ifneq ($(filter ipq% mediatek% qualcommax%, $(TARGETID)),)
 	$(INSTALL_BIN) ./files/tempinfo $(1)/sbin/
 endif
+ifneq ($(filter zte,$(TARGETID)),)
+	$(INSTALL_BIN) ./files/61-autocore-zte-soc-target $(1)/etc/uci-defaults/
+endif
 
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(CP) ./files/luci-mod-status-autocore.json $(1)/usr/share/rpcd/acl.d/
