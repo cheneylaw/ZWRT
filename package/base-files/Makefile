@@ -197,6 +197,8 @@ define Package/base-files/install
 	$(if $(filter y,$(CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615)), \
 		$(SED) "s#^DISTRIB_TARGET=.*#DISTRIB_TARGET='zte/zx279132'#" \
 			$(1)/etc/openwrt_release; \
+		$(SED) "s#^OPENWRT_BOARD=.*#OPENWRT_BOARD=\"zte/zx279132\"#" \
+			$(1)/usr/lib/os-release; \
 	)
 
 	$(SED) "s#%PATH%#$(TARGET_INIT_PATH)#g" \
