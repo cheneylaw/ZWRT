@@ -17,7 +17,7 @@ on:
         type: boolean
         default: true
       dev_zte_g7615:
-        description: 'ZTE G7615（ZX279133 光猫）'
+        description: 'ZTE G7615 V1（ZX279132 光猫，project-132SG）'
         type: boolean
         default: false
       dev_zte_f7005mv3:
