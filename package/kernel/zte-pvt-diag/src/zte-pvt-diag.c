@@ -368,33 +368,45 @@ static unsigned long pvt132_stamp;
 static int pvt132_sample(u32 *raw)
 {
 	u32 v;
-	unsigned long waited = 0;
 	int i, loops;
 
 	if (!pvt132_regs)
 		return -ENODEV;
 
+	/* While idle the block parks data at 0x1000: the done bit is set but
+	 * the value is zero.  Holding ctrl at 0 clears the value, otherwise the
+	 * very first poll after a start looks like an instant success with a
+	 * raw value of 0 (which reads back as about -1167 C). */
 	writel(0, pvt132_regs + PVT132_CTRL);
+	for (i = 0; i < 50; i++) {
+		v = readl(pvt132_regs + PVT132_DATA);
+		if (!(v & BIT(pvt132_ready_bit)) || !(v & PVT132_RAW_MASK))
+			break;
+		usleep_range(1000, 1500);
+	}
+
 	if (pvt132_delay_ms)
 		msleep(pvt132_delay_ms);
 
 	writel((u32)pvt132_ctrl, pvt132_regs + PVT132_CTRL);
 
-	loops = (int)(pvt132_wait_ms * 1000 / 2000) + 1;
+	loops = (int)pvt132_wait_ms + 1;
 	for (i = 0; i < loops; i++) {
 		v = readl(pvt132_regs + PVT132_DATA);
-		if (v & BIT(pvt132_ready_bit)) {
+		if ((v & BIT(pvt132_ready_bit)) && (v & PVT132_RAW_MASK)) {
 			*raw = v & PVT132_RAW_MASK;
 			return 0;
 		}
-		usleep_range(1000, 2000);
-		waited += 2;
+		usleep_range(1000, 1500);
 	}
 
 	v = readl(pvt132_regs + PVT132_DATA);
 	*raw = v & PVT132_RAW_MASK;
-	pr_info("zte-pvt-diag: conversion timeout after %lums, ctrl=0x%08x data=0x%08x\n",
-		waited, readl(pvt132_regs + PVT132_CTRL), v);
+	if (*raw)		/* late, but still a real conversion */
+		return 0;
+
+	pr_info_ratelimited("zte-pvt-diag: conversion timeout, ctrl=0x%08x data=0x%08x\n",
+			    readl(pvt132_regs + PVT132_CTRL), v);
 	return -ETIMEDOUT;
 }
 
@@ -418,11 +430,12 @@ static int pvt132_cached(long *mc)
 	}
 
 	ret = pvt132_sample(&raw);
-	/* A timed-out conversion that still produced a plausible code is
-	 * better than nothing: report it instead of failing the read. */
-	if (!ret || raw) {
+	if (!ret) {
 		pvt132_cached_mc = pvt132_to_mc(raw);
 		pvt132_stamp = jiffies;
+		*mc = pvt132_cached_mc;
+	} else if (pvt132_stamp) {
+		/* Keep reporting the last good reading rather than failing. */
 		*mc = pvt132_cached_mc;
 		ret = 0;
 	}
@@ -502,9 +515,13 @@ static void pvt132_probe(void)
 	pvt132_regs = pvt132_page + (pvt132_base & ~PAGE_MASK);
 
 	ret = pvt132_sample(&raw);
-	pr_info("zte-pvt-diag: pvt@0x%lx ctrl=0x%lx raw=%u%s -> %ld mC (t25=%lu, %lu mC/LSB)\n",
-		pvt132_base, pvt132_ctrl, raw, ret ? " (timeout)" : "",
-		pvt132_to_mc(raw), pvt132_t25, pvt132_mc_per_lsb);
+	if (ret || !raw)
+		pr_info("zte-pvt-diag: pvt@0x%lx ctrl=0x%lx raw=%u (no reading)\n",
+			pvt132_base, pvt132_ctrl, raw);
+	else
+		pr_info("zte-pvt-diag: pvt@0x%lx ctrl=0x%lx raw=%u -> %ld mC (t25=%lu, %lu mC/LSB)\n",
+			pvt132_base, pvt132_ctrl, raw, pvt132_to_mc(raw),
+			pvt132_t25, pvt132_mc_per_lsb);
 
 	pvt132_pdev = platform_device_register_simple("zx279132-pvt", -1,
 						     NULL, 0);
@@ -536,11 +553,13 @@ static void pvt132_remove(void)
 		pvt132_pdev = NULL;
 	}
 
+	mutex_lock(&pvt132_lock);
 	if (pvt132_regs) {
 		iounmap(pvt132_page);
 		pvt132_page = NULL;
 		pvt132_regs = NULL;
 	}
+	mutex_unlock(&pvt132_lock);
 }
 
 static int __init pvt_diag_init(void)
