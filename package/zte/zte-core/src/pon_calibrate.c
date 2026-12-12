@@ -1377,12 +1377,59 @@ static void write_calib_state_file(const char *status, const char *chip,
 		fputs(body, stdout);
 }
 
+static bool calib_name_is_g7615(const char *name)
+{
+	return name && *name &&
+	       (strcmp(name, "zte,g7615") == 0 ||
+		strcmp(name, "zte,g7615-cu") == 0 ||
+		strcmp(name, "zte,g7615-ct") == 0 ||
+		strcmp(name, "zte_g7615") == 0 ||
+		strcmp(name, "zte-g7615") == 0 ||
+		strcmp(name, "g7615") == 0);
+}
+
+static bool calib_board_is_g7615(void)
+{
+	char rel[384], buf[256];
+	FILE *fp = fopen(zc_rel_path("/tmp/sysinfo/board_name",
+				     rel, sizeof(rel)), "r");
+	size_t n, off = 0;
+
+	if (fp) {
+		n = fread(buf, 1, sizeof(buf) - 1U, fp);
+		fclose(fp);
+		buf[n] = '\0';
+		while (n > 0 && (buf[n - 1U] == '\n' || buf[n - 1U] == '\r'))
+			buf[--n] = '\0';
+		if (calib_name_is_g7615(buf))
+			return true;
+	}
+
+	fp = fopen(zc_rel_path("/proc/device-tree/compatible",
+			       rel, sizeof(rel)), "rb");
+	if (!fp)
+		return false;
+	n = fread(buf, 1, sizeof(buf) - 1U, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	while (off < n) {
+		const char *tok = buf + off;
+		size_t tlen = strlen(tok);
+
+		if (calib_name_is_g7615(tok))
+			return true;
+		off += tlen + 1U;
+	}
+	return false;
+}
+
 static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 				    size_t *nmnts_out)
 {
 	size_t nmnts = 0;
 	const char *mock_dir = getenv("ZTE_CALIB_MOCK_DIR");
 	const char *mock_param = getenv("ZTE_CALIB_MOCK_PARAM_DIR");
+	bool skip_usercfg = calib_board_is_g7615();
 
 	memset(mounts, 0, sizeof(struct calib_mount) * MAX_CALIB_MOUNTS);
 	if (mock_dir && *mock_dir) {
@@ -1412,6 +1459,16 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 	for (size_t g = 0; g < 4 && nmnts < MAX_CALIB_MOUNTS; g++) {
 		char mtd_dev[64], pidx[32];
 		const char *matched_name = NULL;
+
+		/* G7615 usercfg is a legacy/mixed JFFS2 image.  Mounting it
+		 * makes the kernel scan all 8 MiB and emit Magic bitmask errors;
+		 * the required BOSA calibration files are in parameter tags.
+		 */
+		if (g == 3 && skip_usercfg) {
+			fprintf(stderr,
+				"zte-pon-calibrate: skipping usercfg on G7615 (legacy JFFS2)\n");
+			continue;
+		}
 
 		for (size_t a = 0; a < 3 && groups[g][a]; a++) {
 			if (zte_find_mtd_dev(groups[g][a], mtd_dev, sizeof(mtd_dev),
