@@ -7,21 +7,21 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
-PKG_NAME:=zte-pvt-diag
+PKG_NAME:=zx279132-pvt
 PKG_RELEASE:=5
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
 
-define KernelPackage/zte-pvt-diag
+define KernelPackage/zx279132-pvt
   SUBMENU:=Other modules
   TITLE:=ZX279132 PVT temperature sensor (hwmon) + diagnostics
-  FILES:=$(PKG_BUILD_DIR)/zte-pvt-diag.ko
-  AUTOLOAD:=$(call AutoLoad,50,zte-pvt-diag)
+  FILES:=$(PKG_BUILD_DIR)/zx279132-pvt.ko
+  AUTOLOAD:=$(call AutoLoad,50,zx279132-pvt)
   KCONFIG:=
 endef
 
-define KernelPackage/zte-pvt-diag/description
+define KernelPackage/zx279132-pvt/description
   ZX279132 temperature sensor, located 2026-12-11 at 0x00600100: channel 1
   control at +0x00, data at +0x04 (raw = data & 0xFFF, BIT(12) = done),
   started by writing 0x307, calibrated with efuse 0x14f11044 (T25/T75).
@@ -39,4 +39,4 @@ define Build/Compile
 	$(KERNEL_MAKE) M="$(PKG_BUILD_DIR)" modules
 endef
 
-$(eval $(call KernelPackage,zte-pvt-diag))
+$(eval $(call KernelPackage,zx279132-pvt))

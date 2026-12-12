@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * zte-pvt-diag - diagnose where the ZX279132 PVT block lives.
+ * zx279132-pvt - ZX279132 PVT temperature sensor via hwmon, plus probes.
+ *
+ * Runtime job: read the PVT at 0x00600100 and expose it as hwmon
+ * "zx279132_pvt" (temp1_input, millidegrees).  The scan/probe_bits/gate_*
+ * knobs below are how that address was found; they stay for later debugging
+ * and are off by default.
  *
  * The ZX279133 PVT sensor sits at 0x10e70000.  On ZX279132 that address does
  * not answer: the hwmon driver reads 0x10e70020 and the box dies.
@@ -144,7 +149,7 @@ static __printf(1, 2) void diag_write(const char *fmt, ...)
 	line[len++] = '\n';
 	line[len] = '\0';
 
-	pr_info("zte-pvt-diag: %s", line);
+	pr_info("zx279132-pvt: %s", line);
 
 	if (diag_file) {
 		kernel_write(diag_file, line, len, &pos);
@@ -405,7 +410,7 @@ static int pvt132_sample(u32 *raw)
 	if (*raw)		/* late, but still a real conversion */
 		return 0;
 
-	pr_info_ratelimited("zte-pvt-diag: conversion timeout, ctrl=0x%08x data=0x%08x\n",
+	pr_info_ratelimited("zx279132-pvt: conversion timeout, ctrl=0x%08x data=0x%08x\n",
 			    readl(pvt132_regs + PVT132_CTRL), v);
 	return -ETIMEDOUT;
 }
@@ -509,24 +514,24 @@ static void pvt132_probe(void)
 	 * page aligned, and writing to 0x00600000 does nothing. */
 	pvt132_page = ioremap(pvt132_base & PAGE_MASK, PAGE_SIZE);
 	if (!pvt132_page) {
-		pr_err("zte-pvt-diag: ioremap 0x%lx failed\n", pvt132_base);
+		pr_err("zx279132-pvt: ioremap 0x%lx failed\n", pvt132_base);
 		return;
 	}
 	pvt132_regs = pvt132_page + (pvt132_base & ~PAGE_MASK);
 
 	ret = pvt132_sample(&raw);
 	if (ret || !raw)
-		pr_info("zte-pvt-diag: pvt@0x%lx ctrl=0x%lx raw=%u (no reading)\n",
+		pr_info("zx279132-pvt: pvt@0x%lx ctrl=0x%lx raw=%u (no reading)\n",
 			pvt132_base, pvt132_ctrl, raw);
 	else
-		pr_info("zte-pvt-diag: pvt@0x%lx ctrl=0x%lx raw=%u -> %ld mC (t25=%lu, %lu mC/LSB)\n",
+		pr_info("zx279132-pvt: pvt@0x%lx ctrl=0x%lx raw=%u -> %ld mC (t25=%lu, %lu mC/LSB)\n",
 			pvt132_base, pvt132_ctrl, raw, pvt132_to_mc(raw),
 			pvt132_t25, pvt132_mc_per_lsb);
 
 	pvt132_pdev = platform_device_register_simple("zx279132-pvt", -1,
 						     NULL, 0);
 	if (IS_ERR(pvt132_pdev)) {
-		pr_err("zte-pvt-diag: platform_device failed (%ld)\n",
+		pr_err("zx279132-pvt: platform_device failed (%ld)\n",
 		       PTR_ERR(pvt132_pdev));
 		pvt132_pdev = NULL;
 		return;
@@ -536,7 +541,7 @@ static void pvt132_probe(void)
 						      "zx279132_pvt", NULL,
 						      &pvt132_chip_info, NULL);
 	if (IS_ERR(pvt132_hwmon)) {
-		pr_err("zte-pvt-diag: hwmon register failed (%ld)\n",
+		pr_err("zx279132-pvt: hwmon register failed (%ld)\n",
 		       PTR_ERR(pvt132_hwmon));
 		pvt132_hwmon = NULL;
 	}
@@ -571,7 +576,7 @@ static int __init pvt_diag_init(void)
 
 	diag_file = filp_open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
 	if (IS_ERR(diag_file)) {
-		pr_warn("zte-pvt-diag: %s unavailable (%ld), dmesg only\n",
+		pr_warn("zx279132-pvt: %s unavailable (%ld), dmesg only\n",
 			log_path, PTR_ERR(diag_file));
 		diag_file = NULL;
 	}
@@ -713,7 +718,7 @@ static void __exit pvt_diag_exit(void)
 			writel(gate_old[1], crm + PVT_WCLK_GATE_REG);
 			if (gate3_reg != 0xffffffffU) {
 				writel(gate3_old, crm + gate3_reg);
-				pr_info("zte-pvt-diag: restored +0x%02x = 0x%08x\n",
+				pr_info("zx279132-pvt: restored +0x%02x = 0x%08x\n",
 					gate3_reg, gate3_old);
 				gate3_reg = 0xffffffffU;
 			}
@@ -727,7 +732,7 @@ static void __exit pvt_diag_exit(void)
 		diag_file = NULL;
 	}
 
-	pr_info("zte-pvt-diag: unloaded\n");
+	pr_info("zx279132-pvt: unloaded\n");
 }
 
 module_init(pvt_diag_init);
