@@ -6,9 +6,11 @@
 #   - SR1010 Max (zte,zx279133-sr1010-max): 16 MiB SR1010 kernel slot
 #     (`kernel` @ 0x600000 via `zte-fwslot flash-single`) + 106 MiB shared
 #     dynamic UBI (`ubi` @ 0x1600000 via `nand_do_upgrade` with CI_KERNPART=none).
-#   - Standard OpenWrt NAND/UBI boards (e.g. ZTE ZXHN F7005MV3 / G7615 with raw
+#   - Standard OpenWrt NAND/UBI boards (e.g. ZTE ZXHN F7005MV3 with raw
 #     `kernel` MTD + shared `ubi` dynamic `rootfs` & `rootfs_data` volumes):
 #     upstream sysupgrade-tar via /lib/upgrade/nand.sh (`nand_do_upgrade`).
+#   - ZX279132 G7615 (zte,g7615): dedicated `zte_g7615_do_upgrade` path that
+#     rebuilds UBI first and writes the raw FIT kernel last (see below).
 #   - ZTE XGPON/10G-EPON ONUs using stock `zxboot` `kernel1` slot (STAR SG350H
 #     and homologous models):
 #       * Shared-UBI layout (`sysupgrade-tar`): 0x99999999 pure-FIT `kernel`
@@ -689,6 +691,184 @@ zte_mtd_is_writeable() {
 	[ -n "$flags" ] && [ $(( flags & 0x400 )) -ne 0 ]
 }
 
+# ---------------------------------------------------------------------------
+# ZX279132 G7615 "Scheme A" flash layout:
+#   kernel   8 MiB raw MTD @ 0x07700000
+#   ubi    128 MiB         @ 0x07f00000
+# The two partitions do NOT overlap.  The generic nand_upgrade_tar() still
+# runs its "invalidate kernel" step (zeroing the first eraseblock) before
+# nand_upgrade_prepare_ubi(), because that helper only checks whether a raw
+# kernel MTD exists.  When sysupgrade is started from the flashed system, the
+# squashfs root ubiblock is still held by the kernel after switch_to_ramfs(),
+# ubirmvol/ubimkvol for "rootfs" can fail, nand_upgrade_tar() returns early,
+# and nand_do_upgrade_failed() reboots with an erased kernel header.  The M6
+# bootloader then reports no_valid_kernel and drops into the recovery page.
+#
+# Upgrade in the opposite order: validate and extract everything first,
+# rebuild UBI, then write the FIT kernel LAST.  A failure at any earlier step
+# leaves the bootable kernel intact, so the box boots the old firmware instead
+# of bricking.  do_stage2 performs the final reboot for us.
+# ---------------------------------------------------------------------------
+
+ZTE_G7615_KERNEL_SIZE=8388608
+ZTE_G7615_UBI_SIZE=134217728
+
+zte_g7615_board_dir() {
+	local img="$1" cmd
+	cmd="$(identify_if_gzip "$img")cat"
+	$cmd < "$img" | tar tf - 2>/dev/null | grep -m 1 '^sysupgrade-.*/$' | sed 's:/$::'
+}
+
+zte_g7615_check_image() {
+	local img="$1" cmd board_dir kmtd umtd ksz klen rlen rtype magic
+
+	kmtd="$(find_mtd_index kernel)"
+	umtd="$(find_mtd_index ubi)"
+	[ -n "$kmtd" ] && [ -n "$umtd" ] || {
+		v "G7615 kernel/ubi MTD partitions not found"
+		return 1
+	}
+	if ! zte_mtd_is_writeable "$kmtd" || ! zte_mtd_is_writeable "$umtd"; then
+		v "flash upgrade disabled: G7615 target MTD partition is read-only"
+		return 1
+	fi
+	ksz="$(cat "/sys/class/mtd/mtd${kmtd}/size" 2>/dev/null)"
+	[ "$ksz" = "$ZTE_G7615_KERNEL_SIZE" ] || {
+		v "G7615 unexpected kernel partition size (${ksz:-none})"
+		return 1
+	}
+
+	cmd="$(identify_if_gzip "$img")cat"
+	nand_verify_tar_file "$img" "$cmd" || return 1
+
+	board_dir="$(zte_g7615_board_dir "$img")"
+	[ -n "$board_dir" ] || {
+		v "G7615 sysupgrade tar is missing the board directory"
+		return 1
+	}
+
+	magic="$( ($cmd < "$img" | tar xOf - "$board_dir/kernel" | dd bs=4 count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"') 2>/dev/null )"
+	[ "$magic" = "d00dfeed" ] || {
+		v "G7615 sysupgrade tar has no FIT kernel (magic=${magic:-none})"
+		return 1
+	}
+	klen="$( ($cmd < "$img" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null )"
+	[ -n "$klen" ] && [ "$klen" -gt 0 ] && [ "$klen" -le "$ksz" ] || {
+		v "G7615 FIT kernel is missing or too large ($klen / $ksz)"
+		return 1
+	}
+
+	rlen="$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
+	rtype="$(identify_tar "$img" "$cmd" "$board_dir/root")"
+	[ -n "$rlen" ] && [ "$rlen" -gt 0 ] && [ "$rlen" -lt "$ZTE_G7615_UBI_SIZE" ] &&
+		[ "$rtype" = "squashfs" ] || {
+		v "G7615 sysupgrade tar has missing or invalid root (type=${rtype:-none} size=${rlen:-none})"
+		return 1
+	}
+
+	return 0
+}
+
+zte_g7615_do_upgrade() {
+	local img="$1" cmd board_dir ktmp="/tmp/g7615-kernel.itb"
+	local kmtd umtd klen rlen ubidev rootvol
+
+	cmd="$(identify_if_gzip "$img")cat"
+	nand_verify_tar_file "$img" "$cmd" || {
+		v "G7615 sysupgrade tar integrity check failed; flash untouched"
+		return 1
+	}
+	board_dir="$(zte_g7615_board_dir "$img")"
+	[ -n "$board_dir" ] || {
+		v "G7615 sysupgrade tar is missing the board directory; flash untouched"
+		return 1
+	}
+
+	kmtd="$(find_mtd_index kernel)"
+	umtd="$(find_mtd_index ubi)"
+	[ -n "$kmtd" ] && [ -n "$umtd" ] &&
+		[ -c "/dev/mtd${kmtd}" ] && [ -c "/dev/mtd${umtd}" ] || {
+		v "G7615 kernel/ubi MTD devices not found; flash untouched"
+		return 1
+	}
+
+	# Stage 0: extract the FIT to a regular file.  A broken tar pipe must never
+	# turn into a half-written kernel partition.
+	rm -f "$ktmp"
+	if ! $cmd < "$img" | tar xOf - "$board_dir/kernel" > "$ktmp" || [ ! -s "$ktmp" ]; then
+		rm -f "$ktmp"
+		v "G7615 failed to extract FIT kernel; flash untouched"
+		return 1
+	fi
+	klen="$(wc -c < "$ktmp")"
+	[ "$klen" -gt 0 ] && [ "$klen" -le "$ZTE_G7615_KERNEL_SIZE" ] || {
+		rm -f "$ktmp"
+		v "G7615 FIT kernel size out of range ($klen); flash untouched"
+		return 1
+	}
+	rlen="$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
+	[ -n "$rlen" ] && [ "$rlen" -gt 0 ] && [ "$rlen" -lt "$ZTE_G7615_UBI_SIZE" ] || {
+		rm -f "$ktmp"
+		v "G7615 root image size out of range (${rlen:-none}); flash untouched"
+		return 1
+	}
+
+	# Stage 1: release every reference to UBI, then rebuild the volumes.
+	# nand_detach_ubi() also removes the ubiblock that a running squashfs root
+	# keeps registered across switch_to_ramfs().
+	nand_detach_ubi "ubi" || v "G7615 UBI was not attached, continuing"
+
+	v "G7615 formatting ubi (mtd${umtd})..."
+	if ! ubiformat "/dev/mtd${umtd}" -y; then
+		rm -f "$ktmp"
+		v "G7615 ubiformat failed; kernel untouched"
+		return 1
+	fi
+	if ! ubiattach -m "$umtd"; then
+		rm -f "$ktmp"
+		v "G7615 ubiattach failed; kernel untouched"
+		return 1
+	fi
+	ubidev="$(nand_find_ubi ubi)"
+	[ -n "$ubidev" ] || {
+		rm -f "$ktmp"
+		v "G7615 cannot find attached UBI device; kernel untouched"
+		return 1
+	}
+	if ! ubimkvol "/dev/$ubidev" -N rootfs -s "$rlen" ||
+	   ! ubimkvol "/dev/$ubidev" -N rootfs_data -m; then
+		rm -f "$ktmp"
+		v "G7615 cannot create UBI volumes; kernel untouched"
+		return 1
+	fi
+	rootvol="$(nand_find_volume "$ubidev" rootfs)"
+	[ -n "$rootvol" ] || {
+		rm -f "$ktmp"
+		v "G7615 rootfs UBI volume not found; kernel untouched"
+		return 1
+	}
+	v "G7615 writing rootfs ($rlen bytes)..."
+	if ! $cmd < "$img" | tar xOf - "$board_dir/root" | ubiupdatevol "/dev/$rootvol" -s "$rlen" -; then
+		rm -f "$ktmp"
+		v "G7615 rootfs write failed; kernel untouched"
+		return 1
+	fi
+
+	nand_do_restore_config
+
+	# Stage 2 (LAST, destructive): only now touch the kernel partition.
+	v "G7615 writing FIT kernel to mtd${kmtd} ($klen bytes)..."
+	if ! mtd write "$ktmp" kernel; then
+		rm -f "$ktmp"
+		v "G7615 kernel write failed; old kernel may still be bootable"
+		return 1
+	fi
+	rm -f "$ktmp"
+	sync
+	v "G7615 sysupgrade successful"
+	return 0
+}
+
 platform_check_image() {
 	local k1 k ubi
 	case "$(zte_board_name)" in
@@ -697,6 +877,9 @@ platform_check_image() {
 			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_check_image "$1"
+			;;
+		zte,g7615|zte,g7615-cu|zte,g7615-ct|zte,zx279132-g7615)
+			zte_g7615_check_image "$1"
 			;;
 		*)
 			k1="$(find_mtd_index kernel1)"
@@ -746,6 +929,9 @@ platform_do_upgrade() {
 			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_do_upgrade "$1"
+			;;
+		zte,g7615|zte,g7615-cu|zte,g7615-ct|zte,zx279132-g7615)
+			zte_g7615_do_upgrade "$1"
 			;;
 		*)
 			k1="$(find_mtd_index kernel1)"
